@@ -1,0 +1,810 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='6' fill='%2322d39b'/></svg>" />
+  <title>DispatchZero — Emergency Voice Operations Console</title>
+  <style>
+    :root {
+      --bg: #090e13;
+      --panel: #0f171f;
+      --panel-2: #131f2a;
+      --border: #1e2f3d;
+      --text: #e6eef5;
+      --muted: #8499aa;
+      --crit: #ff5a36;
+      --warn: #f5b73b;
+      --ok: #22d39b;
+      --cyan: #38bdf8;
+      --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 13px;
+      line-height: 1.45;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 18px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .pulse-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--ok);
+      box-shadow: 0 0 10px var(--ok);
+    }
+    .brand h1 {
+      margin: 0;
+      font-family: var(--mono);
+      font-size: 15px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+    .brand span {
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .telemetry-strip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+    .pill {
+      padding: 4px 9px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      border-radius: 4px;
+      color: var(--text);
+    }
+    .pill.ok { border-color: rgba(34,211,155,0.4); color: var(--ok); }
+    .pill.cyan { border-color: rgba(56,189,248,0.4); color: var(--cyan); }
+    .pill.warn { border-color: rgba(245,183,59,0.4); color: var(--warn); }
+    .pill.crit { border-color: rgba(255,90,54,0.45); color: var(--crit); }
+    button {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 6px 11px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--cyan); }
+    button.primary {
+      background: #0d3a4f;
+      border-color: var(--cyan);
+      color: #dff5ff;
+    }
+    button.danger {
+      background: #401711;
+      border-color: var(--crit);
+      color: #ffdcd5;
+    }
+    button.warn-btn {
+      background: #3d2c0a;
+      border-color: var(--warn);
+      color: #ffecc2;
+    }
+    main {
+      display: grid;
+      grid-template-columns: 330px 1fr 350px;
+      gap: 12px;
+      padding: 12px 16px;
+      min-height: calc(100vh - 58px);
+    }
+    @media (max-width: 1180px) {
+      main { grid-template-columns: 1fr; }
+    }
+    .col {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-width: 0;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .card-hd {
+      padding: 8px 12px;
+      background: var(--panel-2);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+    .card-bd { padding: 10px 12px; }
+    svg.radar {
+      width: 100%;
+      height: 220px;
+      background: #070b0f;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      display: block;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+    th, td {
+      text-align: left;
+      padding: 5px 6px;
+      border-bottom: 1px solid #16232e;
+    }
+    th { color: var(--muted); font-weight: 500; }
+    .tag {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 3px;
+      font-family: var(--mono);
+      font-size: 10px;
+      text-transform: uppercase;
+    }
+    .tag-CRITICAL { background: rgba(255,90,54,0.18); color: var(--crit); border: 1px solid rgba(255,90,54,0.45); }
+    .tag-HIGH { background: rgba(245,183,59,0.16); color: var(--warn); border: 1px solid rgba(245,183,59,0.45); }
+    .tag-MEDIUM, .tag-DISPATCHED { background: rgba(56,189,248,0.14); color: var(--cyan); border: 1px solid rgba(56,189,248,0.35); }
+    .tag-AVAILABLE, .tag-OPEN { background: rgba(34,211,155,0.14); color: var(--ok); border: 1px solid rgba(34,211,155,0.35); }
+    .tag-ESCALATED { background: rgba(255,90,54,0.3); color: #fff; border: 1px solid var(--crit); }
+    .feed {
+      height: 330px;
+      overflow-y: auto;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .wire-panel {
+      display: none;
+      margin-top: 8px;
+      max-height: 180px;
+      overflow-y: auto;
+      padding: 8px 10px;
+      background: #060a0e;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: #9dd6f7;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .wire-panel.open { display: block; }
+    .ev {
+      padding: 6px 8px;
+      border-left: 3px solid var(--border);
+      background: #0b1117;
+      border-radius: 0 4px 4px 0;
+    }
+    .ev.caller { border-left-color: var(--cyan); }
+    .ev.interim { border-left-color: #466278; opacity: 0.72; font-style: italic; }
+    .ev.agent { border-left-color: var(--ok); }
+    .ev.tool { border-left-color: var(--warn); }
+    .ev.barge { border-left-color: var(--crit); background: #1d1010; }
+    .ev .meta {
+      font-size: 10px;
+      color: var(--muted);
+      margin-bottom: 2px;
+      display: flex;
+      justify-content: space-between;
+    }
+    .sim-controls {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+    input[type="text"] {
+      flex: 1;
+      min-width: 180px;
+      padding: 7px 10px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: #070b0f;
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 13px;
+    }
+    .live-reply {
+      min-height: 58px;
+      padding: 8px 10px;
+      background: #070b0f;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      font-family: var(--sans);
+      color: #d6f7ec;
+    }
+    .incident-card {
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      background: #0b1117;
+      border-radius: 5px;
+      margin-bottom: 8px;
+    }
+    .incident-card:last-child { margin-bottom: 0; }
+    .inc-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 4px;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+    dialog {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--cyan);
+      border-radius: 6px;
+      padding: 16px;
+      max-width: 420px;
+      width: 92%;
+    }
+    dialog::backdrop { background: rgba(0,0,0,0.72); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="pulse-dot" id="hudDot"></div>
+      <div>
+        <h1>DispatchZero // Twilio ConversationRelay</h1>
+        <span>Emergency Utility Triage, Cluster Deduplication &amp; Live Crew Dispatch</span>
+      </div>
+    </div>
+    <div class="telemetry-strip">
+      <span class="pill ok" id="hudConn">HUD: CONNECTING</span>
+      <span class="pill cyan" id="langBadge">LANG: en-US</span>
+      <span class="pill" id="ttftBadge">TTFT: -- ms</span>
+      <span class="pill warn" id="bargeBadge">BARGE-INS: 0</span>
+      <button class="primary" id="openOutboundBtn">Outbound PSTN Call</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="col">
+      <div class="card">
+        <div class="card-hd">
+          <span>Sector Grid Radar</span>
+          <span id="unitSummary">6 UNITS</span>
+        </div>
+        <div class="card-bd">
+          <svg class="radar" viewBox="0 0 100 95" id="gridRadar"></svg>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <span>Municipal Field Units</span>
+          <span>LIVE ROSTER</span>
+        </div>
+        <div class="card-bd" style="padding: 4px 10px 10px;">
+          <table>
+            <thead>
+              <tr><th>Unit</th><th>Sector</th><th>Status</th><th>ETA</th></tr>
+            </thead>
+            <tbody id="unitsBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="col">
+      <div class="card">
+        <div class="card-hd">
+          <span>Live ConversationRelay Stream (/ws/hud)</span>
+          <div class="row">
+            <button id="toggleWireBtn" style="padding:2px 7px;">Show Wire JSON</button>
+            <button id="clearFeedBtn" style="padding:2px 7px;">Clear</button>
+          </div>
+        </div>
+        <div class="card-bd">
+          <div class="feed" id="eventFeed"></div>
+          <pre class="wire-panel" id="wireJsonLog">// Waiting for ConversationRelay /ws/sim frames...</pre>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <span>Browser ConversationRelay Simulator (/ws/sim — Prototype Only)</span>
+          <span id="simStatus" style="color:var(--muted);">DISCONNECTED</span>
+        </div>
+        <div class="card-bd sim-controls">
+          <div class="row">
+            <button class="primary" id="simConnectBtn">Start Simulated Call</button>
+            <button id="micBtn">Speak (Mic)</button>
+            <label style="font-family:var(--mono);font-size:11px;display:flex;align-items:center;gap:4px;">
+              <input type="checkbox" id="ttsToggle" /> Browser TTS
+            </label>
+            <button class="danger" id="bargeBtn" disabled>Barge-In Interrupt</button>
+          </div>
+          <div class="row">
+            <button class="warn-btn" data-dtmf="1">DTMF 1: Status</button>
+            <button class="warn-btn" data-dtmf="9">DTMF 9: Lang (EN/ES/TR)</button>
+            <button class="danger" data-dtmf="0">DTMF 0: Supervisor</button>
+          </div>
+          <div class="row">
+            <button class="preset-btn" data-text="Hi, I am at 1425 Elm Street in Oakridge, another tree limb hit the sparking line near my driveway.">Scenario: Oakridge Cluster</button>
+            <button class="preset-btn" data-text="There is a strong natural gas smell outside Riverside Bridge apartment 4 and my neighbor feels dizzy.">Scenario: Riverside Gas + Med</button>
+            <button class="preset-btn" data-text="Emergency on Pine Avenue in Northgate! A transformer is on fire beside two parked cars.">Scenario: Northgate Arcing</button>
+          </div>
+          <div class="row">
+            <input type="text" id="callerInput" placeholder="Speak or type emergency report..." disabled />
+            <button class="primary" id="sendPromptBtn" disabled>Send Turn</button>
+          </div>
+          <div class="live-reply" id="simReplyBox">Demonstration prototype only (no real crews dispatched; dial 911 for real emergencies). Press "Start Simulated Call" to test ConversationRelay over /ws/sim.</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="col">
+      <div class="card">
+        <div class="card-hd">
+          <span>Active Outage Clusters &amp; Tickets</span>
+          <span id="incidentCount">0 ACTIVE</span>
+        </div>
+        <div class="card-bd" id="incidentsList"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <span>SMS Dispatch Receipts</span>
+          <span>TWILIO / AUDIT</span>
+        </div>
+        <div class="card-bd" id="receiptsList"></div>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="outboundDialog">
+    <h3 style="margin-top:0;font-family:var(--mono);font-size:14px;">Trigger Outbound Demo Call</h3>
+    <p style="color:var(--muted);font-size:12px;">Uses Twilio REST API to dial a consented North American (+1) phone number and bridge into DispatchZero ConversationRelay. Prototype simulation only — never real 911 dispatch.</p>
+    <div style="display:flex;flex-direction:column;gap:8px;">
+      <input type="text" id="outboundPhone" placeholder="+14155550101 (US/CA E.164)" />
+      <input type="password" id="outboundToken" placeholder="Operator Demo Token" />
+      <label style="font-size:11px;color:var(--muted);display:flex;align-items:flex-start;gap:6px;">
+        <input type="checkbox" id="outboundConsent" style="margin-top:2px;" />
+        <span>I confirm I own or have explicit consent to dial this phone number for a prototype demonstration.</span>
+      </label>
+      <label style="font-size:11px;color:var(--muted);display:flex;align-items:flex-start;gap:6px;">
+        <input type="checkbox" id="outboundSmsConsent" style="margin-top:2px;" />
+        <span>Optional: I also confirm explicit recipient opt-in to receive a simulated SMS dispatch ticket receipt.</span>
+      </label>
+      <div id="outboundResult" style="font-family:var(--mono);font-size:11px;color:var(--warn);"></div>
+      <div class="row" style="justify-content:flex-end;">
+        <button id="closeOutboundBtn">Close</button>
+        <button class="primary" id="submitOutboundBtn">Dial Number</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script>
+    const SECTORS = {
+      Oakridge: [28, 34],
+      Harborview: [76, 72],
+      Northgate: [48, 18],
+      Midtown: [50, 50],
+      Riverside: [22, 74],
+    };
+    const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+    const feedEl = document.getElementById("eventFeed");
+    const wireEl = document.getElementById("wireJsonLog");
+    const simReplyBox = document.getElementById("simReplyBox");
+    let hudWs = null;
+    let callWs = null;
+    let simReplyBuffer = "";
+    let bargeCount = 0;
+    let activeLang = "en-US";
+    const wireLines = [];
+
+    function escapeHtml(s) {
+      return String(s ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function redactWirePayload(val) {
+      if (Array.isArray(val)) return val.map(redactWirePayload);
+      if (val && typeof val === "object") {
+        const out = {};
+        for (const [k, v] of Object.entries(val)) {
+          out[k] = /token|secret|auth|password/i.test(k) ? "[REDACTED]" : redactWirePayload(v);
+        }
+        return out;
+      }
+      return val;
+    }
+
+    function logWire(dir, payload) {
+      const ts = new Date().toISOString().slice(11, 23);
+      const safe = typeof payload === "string" ? payload : JSON.stringify(redactWirePayload(payload));
+      wireLines.push(`[${ts}] ${dir} ${safe}`);
+      if (wireLines.length > 40) wireLines.shift();
+      if (wireEl) {
+        wireEl.textContent = wireLines.join("\n");
+        wireEl.scrollTop = wireEl.scrollHeight;
+      }
+    }
+
+    function sendWsFrame(payload) {
+      if (!callWs || callWs.readyState !== WebSocket.OPEN) return;
+      logWire("TX ->", payload);
+      callWs.send(JSON.stringify(payload));
+    }
+
+    function addFeed(cls, label, body, right = "") {
+      const div = document.createElement("div");
+      div.className = `ev ${cls}`;
+      const meta = document.createElement("div");
+      meta.className = "meta";
+      const sLeft = document.createElement("span");
+      sLeft.textContent = String(label ?? "");
+      const sRight = document.createElement("span");
+      sRight.textContent = String(right ?? "");
+      meta.appendChild(sLeft);
+      meta.appendChild(sRight);
+      const bodyDiv = document.createElement("div");
+      bodyDiv.textContent = String(body ?? "");
+      div.appendChild(meta);
+      div.appendChild(bodyDiv);
+      feedEl.appendChild(div);
+      feedEl.scrollTop = feedEl.scrollHeight;
+    }
+
+    function renderBoard(data) {
+      const incidents = data.incidents || [];
+      const units = data.units || [];
+      const receipts = data.receipts || [];
+
+      document.getElementById("incidentCount").textContent = `${incidents.length} ACTIVE`;
+      document.getElementById("incidentsList").innerHTML = incidents.map((i) => `
+        <div class="incident-card">
+          <div class="inc-top">
+            <strong>${escapeHtml(i.incident_id)} · ${escapeHtml(i.sector)}</strong>
+            <span class="tag tag-${escapeHtml(i.severity)}">${escapeHtml(i.severity)}</span>
+          </div>
+          <div style="font-size:12px;margin-bottom:4px;">${escapeHtml(i.location)}</div>
+          <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">${escapeHtml(i.details)}</div>
+          <div class="inc-top" style="margin-bottom:0;color:var(--cyan);">
+            <span>Reports: ${escapeHtml(i.report_count)}x</span>
+            <span>Unit: ${escapeHtml(i.assigned_unit_id || "PENDING")} (${escapeHtml(i.status)})</span>
+          </div>
+        </div>
+      `).join("");
+
+      const avail = units.filter((u) => u.status === "AVAILABLE").length;
+      document.getElementById("unitSummary").textContent = `${avail}/${units.length} AVAIL`;
+      document.getElementById("unitsBody").innerHTML = units.map((u) => `
+        <tr>
+          <td>${escapeHtml(u.unit_id)}</td>
+          <td>${escapeHtml(u.sector)}</td>
+          <td><span class="tag tag-${escapeHtml(u.status)}">${escapeHtml(u.status)}</span></td>
+          <td>${u.eta_minutes ? escapeHtml(u.eta_minutes) + "m" : "-"}</td>
+        </tr>
+      `).join("");
+
+      document.getElementById("receiptsList").innerHTML = receipts.slice(0, 6).map((r) => `
+        <div class="incident-card">
+          <div class="inc-top"><span>${escapeHtml(r.receipt_id)} · ${escapeHtml(r.incident_id)}</span><span class="tag tag-DISPATCHED">${escapeHtml(r.delivery_mode)}</span></div>
+          <div style="font-size:11px;color:var(--muted);">${escapeHtml(r.message)}</div>
+        </div>
+      `).join("") || `<div style="color:var(--muted);font-size:11px;">No SMS receipts sent yet.</div>`;
+
+      const svg = document.getElementById("gridRadar");
+      let nodes = `
+        <line x1="0" y1="47.5" x2="100" y2="47.5" stroke="#13222e" stroke-width="0.4" />
+        <line x1="50" y1="0" x2="50" y2="95" stroke="#13222e" stroke-width="0.4" />
+        <circle cx="50" cy="47.5" r="38" fill="none" stroke="#142836" stroke-width="0.5" stroke-dasharray="2 2" />
+      `;
+      for (const [name, [x, y]] of Object.entries(SECTORS)) {
+        const secIncs = incidents.filter((inc) => inc.sector === name);
+        const hasCrit = secIncs.some((inc) => inc.severity === "CRITICAL");
+        const color = secIncs.length ? (hasCrit ? "#ff5a36" : "#f5b73b") : "#22d39b";
+        if (secIncs.length) {
+          nodes += `<circle cx="${x}" cy="${y}" r="8" fill="${color}" fill-opacity="0.14" stroke="${color}" stroke-width="0.5" />`;
+        }
+        nodes += `<circle cx="${x}" cy="${y}" r="2.2" fill="${color}" />`;
+        nodes += `<text x="${x}" y="${y - 4.5}" text-anchor="middle" fill="#b7cad9" font-size="3.6" font-family="monospace">${name.toUpperCase()}</text>`;
+      }
+      for (const u of units) {
+        const ux = Number(u.lat);
+        const uy = Number(u.lon);
+        if (Number.isFinite(ux) && Number.isFinite(uy)) {
+          const fill = u.status === "AVAILABLE" ? "#22d39b" : "#38bdf8";
+          nodes += `<rect x="${ux - 1.5}" y="${uy + 2.5}" width="3" height="3" fill="${fill}" />`;
+        }
+      }
+      svg.innerHTML = nodes;
+    }
+
+    let boardRefreshTimer = null;
+    async function refreshBoard() {
+      if (boardRefreshTimer) return;
+      boardRefreshTimer = setTimeout(async () => {
+        boardRefreshTimer = null;
+        try {
+          const res = await fetch("/api/incidents");
+          if (res.ok) renderBoard(await res.json());
+        } catch (err) {
+          console.warn("Board refresh skipped:", err);
+        }
+      }, 250);
+    }
+
+    let hudRetryMs = 1000;
+    function connectHud() {
+      hudWs = new WebSocket(`${wsProto}//${location.host}/ws/hud`);
+      hudWs.onopen = () => {
+        hudRetryMs = 1000;
+        document.getElementById("hudConn").textContent = "HUD: LIVE";
+      };
+      hudWs.onclose = () => {
+        document.getElementById("hudConn").textContent = "HUD: RECONNECTING";
+        const jitter = Math.floor(Math.random() * 500);
+        setTimeout(connectHud, hudRetryMs + jitter);
+        hudRetryMs = Math.min(30000, hudRetryMs * 2);
+      };
+      hudWs.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "snapshot") {
+          renderBoard(msg);
+          return;
+        }
+        if (msg.language) {
+          activeLang = msg.language;
+          document.getElementById("langBadge").textContent = `LANG: ${activeLang}`;
+        }
+        if (msg.type === "call_setup") {
+          addFeed("caller", "CALL SETUP", `CallSid ${msg.callSid} from ${msg.callerPhone}`, msg.callType);
+        } else if (msg.type === "caller_interim") {
+          addFeed("interim", `CALLER INTERIM (${msg.turnState})`, msg.text);
+        } else if (msg.type === "caller_final") {
+          addFeed("caller", "CALLER FINAL", msg.text);
+        } else if (msg.type === "tool_call") {
+          addFeed("tool", `TOOL: ${msg.tool}`, JSON.stringify(msg.result));
+          refreshBoard();
+        } else if (msg.type === "board_updated") {
+          refreshBoard();
+        } else if (msg.type === "agent_token") {
+          if (msg.ttftMs) document.getElementById("ttftBadge").textContent = `TTFT: ${msg.ttftMs} ms`;
+        } else if (msg.type === "agent_done") {
+          if (msg.ttftMs) document.getElementById("ttftBadge").textContent = `TTFT: ${msg.ttftMs} ms`;
+          addFeed("agent", "DISPATCHZERO VOICE", msg.fullText, msg.ttftMs ? `${msg.ttftMs}ms TTFT` : "");
+        } else if (msg.type === "barge_in") {
+          bargeCount += 1;
+          document.getElementById("bargeBadge").textContent = `BARGE-INS: ${bargeCount}`;
+          addFeed("barge", "BARGE-IN INTERRUPT", `Heard before interrupt: "${msg.utteranceUntilInterrupt}"`, `${msg.durationUntilInterruptMs}ms`);
+        } else if (msg.type === "config_updated") {
+          addFeed("tool", "CONVERSATIONRELAY CONFIG", `Switched to ${msg.language} (voice ${msg.voice})`);
+        }
+      };
+    }
+
+    function speakIfEnabled(text) {
+      if (!document.getElementById("ttsToggle").checked || !("speechSynthesis" in window)) return;
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = activeLang;
+      u.rate = 1.08;
+      window.speechSynthesis.speak(u);
+    }
+
+    function openCallSocket(onReady) {
+      callWs = new WebSocket(`${wsProto}//${location.host}/ws/sim`);
+      callWs.onopen = () => {
+        activeLang = "en-US";
+        document.getElementById("langBadge").textContent = `LANG: ${activeLang}`;
+        document.getElementById("simStatus").textContent = "LIVE WS";
+        document.getElementById("simStatus").style.color = "var(--ok)";
+        document.getElementById("simConnectBtn").textContent = "Hang Up Simulator";
+        document.getElementById("callerInput").disabled = false;
+        document.getElementById("sendPromptBtn").disabled = false;
+        document.getElementById("bargeBtn").disabled = false;
+        const sid = "SIM-" + Math.random().toString(16).slice(2, 8).toUpperCase();
+        sendWsFrame({
+          type: "setup",
+          sessionId: "VX-" + sid,
+          callSid: sid,
+          from: "+15550194420",
+          to: "+17372212163",
+          callType: "WEB_SIMULATOR",
+          direction: "inbound",
+          customParameters: { app: "dispatchzero" },
+        });
+        simReplyBox.textContent = "DispatchZero emergency utilities center. Tell me your location and the hazard, or press 9 to switch languages.";
+        if (typeof onReady === "function") onReady();
+      };
+      callWs.onclose = () => {
+        document.getElementById("simStatus").textContent = "DISCONNECTED";
+        document.getElementById("simStatus").style.color = "var(--muted)";
+        document.getElementById("simConnectBtn").textContent = "Start Simulated Call";
+        document.getElementById("callerInput").disabled = true;
+        document.getElementById("sendPromptBtn").disabled = true;
+        document.getElementById("bargeBtn").disabled = true;
+      };
+      callWs.onmessage = (ev) => {
+        const m = JSON.parse(ev.data);
+        if (m.type !== "text" || m.last || !simReplyBuffer) {
+          logWire("RX <-", m);
+        }
+        if (m.type === "text") {
+          if (!m.last) {
+            simReplyBuffer += m.token;
+            simReplyBox.textContent = simReplyBuffer;
+          } else {
+            speakIfEnabled(simReplyBuffer);
+            simReplyBuffer = "";
+          }
+        } else if (m.type === "config") {
+          if (m.language && m.language.code) {
+            activeLang = m.language.code;
+            document.getElementById("langBadge").textContent = `LANG: ${activeLang}`;
+          }
+          simReplyBox.textContent = `[ConversationRelay Config Updated -> ${m.language.code} / ${m.language.voice}]`;
+        } else if (m.type === "end") {
+          simReplyBox.textContent = `[Call Ended -> Handoff: ${m.handoffData}]`;
+        }
+      };
+    }
+
+    function ensureCallConnected(callback) {
+      if (callWs && callWs.readyState === WebSocket.OPEN) {
+        callback();
+        return;
+      }
+      if (callWs && callWs.readyState === WebSocket.CONNECTING) {
+        const prev = callWs.onopen;
+        callWs.onopen = () => {
+          if (prev) prev();
+          callback();
+        };
+        return;
+      }
+      openCallSocket(callback);
+    }
+
+    document.getElementById("simConnectBtn").onclick = () => {
+      if (callWs && callWs.readyState === WebSocket.OPEN) {
+        callWs.close();
+        return;
+      }
+      openCallSocket();
+    };
+
+    function sendCallerPrompt(txt) {
+      if (!callWs || callWs.readyState !== WebSocket.OPEN || !txt.trim()) return;
+      simReplyBuffer = "";
+      simReplyBox.textContent = "...";
+      if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+      sendWsFrame({
+        type: "prompt",
+        voicePrompt: txt.trim(),
+        lang: activeLang,
+        last: true,
+        turnState: "end",
+      });
+    }
+
+    document.getElementById("sendPromptBtn").onclick = () => {
+      const inp = document.getElementById("callerInput");
+      sendCallerPrompt(inp.value);
+      inp.value = "";
+    };
+    document.getElementById("callerInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") document.getElementById("sendPromptBtn").click();
+    });
+    document.querySelectorAll(".preset-btn").forEach((btn) => {
+      btn.onclick = () => ensureCallConnected(() => sendCallerPrompt(btn.dataset.text));
+    });
+    document.querySelectorAll("[data-dtmf]").forEach((btn) => {
+      btn.onclick = () => ensureCallConnected(() => {
+        simReplyBuffer = "";
+        sendWsFrame({ type: "dtmf", digit: btn.dataset.dtmf });
+      });
+    });
+    document.getElementById("bargeBtn").onclick = () => {
+      if (!callWs || callWs.readyState !== WebSocket.OPEN) return;
+      if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+      const heard = simReplyBox.textContent.slice(0, 48);
+      sendWsFrame({
+        type: "interrupt",
+        utteranceUntilInterrupt: heard,
+        durationUntilInterruptMs: 410,
+      });
+      simReplyBuffer = "";
+    };
+    document.getElementById("micBtn").onclick = () => {
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SR) {
+        alert("Browser SpeechRecognition unavailable here; type or use presets.");
+        return;
+      }
+      ensureCallConnected(() => {
+        const rec = new SR();
+        rec.lang = activeLang;
+        rec.onresult = (ev) => sendCallerPrompt(ev.results[0][0].transcript);
+        rec.start();
+      });
+    };
+    document.getElementById("toggleWireBtn").onclick = () => {
+      const open = wireEl.classList.toggle("open");
+      document.getElementById("toggleWireBtn").textContent = open ? "Hide Wire JSON" : "Show Wire JSON";
+    };
+    document.getElementById("clearFeedBtn").onclick = () => {
+      feedEl.innerHTML = "";
+      wireLines.length = 0;
+      wireEl.textContent = "// Cleared";
+    };
+
+    const dlg = document.getElementById("outboundDialog");
+    document.getElementById("openOutboundBtn").onclick = () => dlg.showModal();
+    document.getElementById("closeOutboundBtn").onclick = () => dlg.close();
+    document.getElementById("submitOutboundBtn").onclick = async () => {
+      const to = document.getElementById("outboundPhone").value.trim();
+      const opToken = document.getElementById("outboundToken").value.trim();
+      const consent = document.getElementById("outboundConsent").checked;
+      const smsConsent = document.getElementById("outboundSmsConsent").checked;
+      const out = document.getElementById("outboundResult");
+      if (!consent) {
+        out.textContent = "Please confirm recipient consent first.";
+        return;
+      }
+      out.textContent = "Submitting...";
+      const res = await fetch("/api/outbound-call", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(opToken ? { "X-Operator-Token": opToken } : {}),
+        },
+        body: JSON.stringify({ to, consent, sms_consent: smsConsent }),
+      });
+      const data = await res.json();
+      out.textContent = data.ok ? `Dialed! CallSid ${data.callSid}` : (data.detail || JSON.stringify(data));
+    };
+
+    refreshBoard();
+    connectHud();
+  </script>
+</body>
+</html>

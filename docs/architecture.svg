@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 800" width="1200" height="800">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#070c11"/>
+      <stop offset="100%" stop-color="#0d1721"/>
+    </linearGradient>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrowMint" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#22d39b"/>
+    </marker>
+    <marker id="arrowWarn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f5b73b"/>
+    </marker>
+    <marker id="arrowCrit" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#ff5a36"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="800" fill="url(#bg)"/>
+  <g stroke="#142330" stroke-width="1">
+    <line x1="0" y1="100" x2="1200" y2="100"/><line x1="0" y1="200" x2="1200" y2="200"/>
+    <line x1="0" y1="300" x2="1200" y2="300"/><line x1="0" y1="400" x2="1200" y2="400"/>
+    <line x1="0" y1="500" x2="1200" y2="500"/><line x1="0" y1="600" x2="1200" y2="600"/>
+    <line x1="0" y1="700" x2="1200" y2="700"/>
+    <line x1="200" y1="0" x2="200" y2="800"/><line x1="400" y1="0" x2="400" y2="800"/>
+    <line x1="600" y1="0" x2="600" y2="800"/><line x1="800" y1="0" x2="800" y2="800"/>
+    <line x1="1000" y1="0" x2="1000" y2="800"/>
+  </g>
+
+  <!-- Title Bar -->
+  <text x="48" y="54" fill="#e6eef5" font-family="Inter, Arial, sans-serif" font-size="26" font-weight="700">DISPATCHZERO — REAL-TIME VOICE AI ARCHITECTURE</text>
+  <text x="48" y="80" fill="#8499aa" font-family="JetBrains Mono, monospace" font-size="14">TWILIO CONVERSATIONRELAY · DEEPGRAM NOVA-3 · ELEVENLABS v4 · VERTEX AI GEMINI SSE · CADDY TLS/WSS</text>
+  <rect x="935" y="34" width="217" height="34" rx="6" fill="#0d3a4f" stroke="#38bdf8" stroke-width="1.5"/>
+  <text x="1043" y="56" text-anchor="middle" fill="#dff5ff" font-family="JetBrains Mono, monospace" font-size="13" font-weight="700">TRACK 1 · VOICE AI AGENT</text>
+
+  <!-- Node 1: Caller PSTN & Simulator -->
+  <rect x="48" y="140" width="230" height="175" rx="10" fill="#0f171f" stroke="#38bdf8" stroke-width="2"/>
+  <text x="163" y="172" text-anchor="middle" fill="#38bdf8" font-family="JetBrains Mono, monospace" font-size="14" font-weight="700">CALLER ENTRY</text>
+  <text x="163" y="204" text-anchor="middle" fill="#e6eef5" font-family="Inter, sans-serif" font-size="15" font-weight="600">PSTN (+1 737-221-2163)</text>
+  <text x="163" y="230" text-anchor="middle" fill="#8499aa" font-family="Inter, sans-serif" font-size="13">Inbound &amp; /api/outbound-call</text>
+  <line x1="72" y1="250" x2="254" y2="250" stroke="#1e2f3d"/>
+  <text x="163" y="274" text-anchor="middle" fill="#22d39b" font-family="Inter, sans-serif" font-size="14" font-weight="600">Browser CR Simulator</text>
+  <text x="163" y="296" text-anchor="middle" fill="#8499aa" font-family="JetBrains Mono, monospace" font-size="12">Live Mic / Presets / DTMF 0,1,9</text>
+
+  <!-- Node 2: Twilio Edge -->
+  <rect x="336" y="125" width="275" height="225" rx="10" fill="#0f171f" stroke="#ff5a36" stroke-width="2"/>
+  <text x="473" y="156" text-anchor="middle" fill="#ff5a36" font-family="JetBrains Mono, monospace" font-size="14" font-weight="700">TWILIO VOICE EDGE</text>
+  <text x="473" y="185" text-anchor="middle" fill="#e6eef5" font-family="JetBrains Mono, monospace" font-size="13" font-weight="600">POST /twiml (X-Twilio-Signature)</text>
+  <text x="473" y="210" text-anchor="middle" fill="#8499aa" font-family="Inter, sans-serif" font-size="13">&lt;Connect&gt;&lt;ConversationRelay&gt;</text>
+  <text x="473" y="235" text-anchor="middle" fill="#e6eef5" font-family="JetBrains Mono, monospace" font-size="12">STT: Deepgram nova-3-general</text>
+  <text x="473" y="257" text-anchor="middle" fill="#e6eef5" font-family="JetBrains Mono, monospace" font-size="12">TTS: ElevenLabs v4_turbo (EN/ES/TR)</text>
+  <text x="473" y="279" text-anchor="middle" fill="#f5b73b" font-family="JetBrains Mono, monospace" font-size="12">turnDetection + partialPrompts</text>
+  <text x="473" y="301" text-anchor="middle" fill="#f5b73b" font-family="JetBrains Mono, monospace" font-size="12">interruptible="any" + DTMF</text>
+  <text x="473" y="326" text-anchor="middle" fill="#22d39b" font-family="JetBrains Mono, monospace" font-size="12">&lt;Failover&gt; Google Journey</text>
+
+  <!-- Node 3: FastAPI Session Orchestrator -->
+  <rect x="668" y="125" width="290" height="260" rx="10" fill="#131f2a" stroke="#22d39b" stroke-width="2"/>
+  <text x="813" y="156" text-anchor="middle" fill="#22d39b" font-family="JetBrains Mono, monospace" font-size="14" font-weight="700">FASTAPI ORCHESTRATOR</text>
+  <text x="813" y="183" text-anchor="middle" fill="#e6eef5" font-family="JetBrains Mono, monospace" font-size="13">wss://.../ws/call (Caddy TLS)</text>
+  <line x1="690" y1="200" x2="936" y2="200" stroke="#1e2f3d"/>
+  <text x="692" y="225" fill="#38bdf8" font-family="JetBrains Mono, monospace" font-size="12">IN:  setup · prompt(turnState)</text>
+  <text x="692" y="246" fill="#38bdf8" font-family="JetBrains Mono, monospace" font-size="12">     interrupt(utteranceUntil) · dtmf</text>
+  <text x="692" y="274" fill="#22d39b" font-family="JetBrains Mono, monospace" font-size="12">OUT: text(token, last) stream</text>
+  <text x="692" y="295" fill="#22d39b" font-family="JetBrains Mono, monospace" font-size="12">     config(DTMF 9 EN/ES/TR swap)</text>
+  <text x="692" y="316" fill="#ff5a36" font-family="JetBrains Mono, monospace" font-size="12">     end(handoffData JSON)</text>
+  <rect x="690" y="334" width="246" height="36" rx="5" fill="#090e13" stroke="#1e2f3d"/>
+  <text x="813" y="357" text-anchor="middle" fill="#8499aa" font-family="JetBrains Mono, monospace" font-size="11.5">Cancel asyncio.Task + rewrite history</text>
+
+  <!-- Node 4: Vertex AI Gemini SSE -->
+  <rect x="668" y="455" width="290" height="175" rx="10" fill="#0f171f" stroke="#f5b73b" stroke-width="2"/>
+  <text x="813" y="486" text-anchor="middle" fill="#f5b73b" font-family="JetBrains Mono, monospace" font-size="14" font-weight="700">VERTEX AI GEMINI SSE</text>
+  <text x="813" y="512" text-anchor="middle" fill="#e6eef5" font-family="JetBrains Mono, monospace" font-size="12.5">gemini-3.1-flash-lite (~250ms TTFT)</text>
+  <line x1="690" y1="528" x2="936" y2="528" stroke="#1e2f3d"/>
+  <text x="692" y="551" fill="#e6eef5" font-family="JetBrains Mono, monospace" font-size="11.5">1. lookup_sector_outages</text>
+  <text x="692" y="570" fill="#e6eef5" font-family="JetBrains Mono, monospace" font-size="11.5">2. create_or_merge_incident (Cluster)</text>
+  <text x="692" y="589" fill="#e6eef5" font-family="JetBrains Mono, monospace" font-size="11.5">3. dispatch_nearest_unit (ETA)</text>
+  <text x="692" y="608" fill="#e6eef5" font-family="JetBrains Mono, monospace" font-size="11.5">4. send_caller_sms · 5. escalate</text>
+
+  <!-- Node 5: Live Operations Radar HUD + SQLite -->
+  <rect x="336" y="455" width="275" height="175" rx="10" fill="#0f171f" stroke="#38bdf8" stroke-width="2"/>
+  <text x="473" y="486" text-anchor="middle" fill="#38bdf8" font-family="JetBrains Mono, monospace" font-size="14" font-weight="700">SQLITE WAL + LIVE HUD</text>
+  <text x="473" y="512" text-anchor="middle" fill="#e6eef5" font-family="JetBrains Mono, monospace" font-size="12">WebSocket /ws/hud Broadcast</text>
+  <text x="473" y="539" text-anchor="middle" fill="#8499aa" font-family="Inter, sans-serif" font-size="13">Atomic Incident Clustering (report_count)</text>
+  <text x="473" y="563" text-anchor="middle" fill="#8499aa" font-family="Inter, sans-serif" font-size="13">Unit Roster Lock + ETA Scoring</text>
+  <text x="473" y="587" text-anchor="middle" fill="#22d39b" font-family="Inter, sans-serif" font-size="13">SVG Sector Radar + Wire JSON Inspector</text>
+  <text x="473" y="611" text-anchor="middle" fill="#f5b73b" font-family="JetBrains Mono, monospace" font-size="12">Real-time TTFT &amp; Barge-In Telemetry</text>
+
+  <!-- Node 6: Outbound SMS & Supervisor Handoff -->
+  <rect x="48" y="455" width="230" height="175" rx="10" fill="#0f171f" stroke="#22d39b" stroke-width="2"/>
+  <text x="163" y="486" text-anchor="middle" fill="#22d39b" font-family="JetBrains Mono, monospace" font-size="14" font-weight="700">TWILIO ACTIONS</text>
+  <text x="163" y="518" text-anchor="middle" fill="#e6eef5" font-family="Inter, sans-serif" font-size="14" font-weight="600">Programmable Messaging</text>
+  <text x="163" y="540" text-anchor="middle" fill="#8499aa" font-family="JetBrains Mono, monospace" font-size="11.5">POST /Messages.json (Ticket SMS)</text>
+  <line x1="72" y1="560" x2="254" y2="560" stroke="#1e2f3d"/>
+  <text x="163" y="584" text-anchor="middle" fill="#ff5a36" font-family="Inter, sans-serif" font-size="14" font-weight="600">Supervisor Handoff</text>
+  <text x="163" y="606" text-anchor="middle" fill="#8499aa" font-family="JetBrains Mono, monospace" font-size="11.5">POST /connect-action (&lt;Dial&gt;)</text>
+
+  <!-- Side Telemetry Cards (Right Column) -->
+  <rect x="996" y="125" width="156" height="505" rx="10" fill="#0b1117" stroke="#1e2f3d" stroke-width="1.5"/>
+  <text x="1074" y="160" text-anchor="middle" fill="#8499aa" font-family="JetBrains Mono, monospace" font-size="12" font-weight="700">RUNTIME SPECS</text>
+  <text x="1074" y="205" text-anchor="middle" fill="#22d39b" font-family="JetBrains Mono, monospace" font-size="22" font-weight="700">3 LANGS</text>
+  <text x="1074" y="226" text-anchor="middle" fill="#8499aa" font-family="Inter, sans-serif" font-size="12">EN / ES / TR (DTMF 9)</text>
+  <line x1="1016" y1="248" x2="1132" y2="248" stroke="#1e2f3d"/>
+  <text x="1074" y="290" text-anchor="middle" fill="#38bdf8" font-family="JetBrains Mono, monospace" font-size="22" font-weight="700">5 TOOLS</text>
+  <text x="1074" y="311" text-anchor="middle" fill="#8499aa" font-family="Inter, sans-serif" font-size="12">Cluster + Dispatch + SMS</text>
+  <line x1="1016" y1="333" x2="1132" y2="333" stroke="#1e2f3d"/>
+  <text x="1074" y="375" text-anchor="middle" fill="#f5b73b" font-family="JetBrains Mono, monospace" font-size="20" font-weight="700">ZERO DROP</text>
+  <text x="1074" y="396" text-anchor="middle" fill="#8499aa" font-family="Inter, sans-serif" font-size="12">Barge-in Truncation</text>
+  <line x1="1016" y1="418" x2="1132" y2="418" stroke="#1e2f3d"/>
+  <text x="1074" y="460" text-anchor="middle" fill="#ff5a36" font-family="JetBrains Mono, monospace" font-size="20" font-weight="700">403 / 200</text>
+  <text x="1074" y="481" text-anchor="middle" fill="#8499aa" font-family="Inter, sans-serif" font-size="12">HMAC-SHA1 Verified</text>
+  <line x1="1016" y1="503" x2="1132" y2="503" stroke="#1e2f3d"/>
+  <text x="1074" y="545" text-anchor="middle" fill="#e6eef5" font-family="JetBrains Mono, monospace" font-size="20" font-weight="700">6/6 PASS</text>
+  <text x="1074" y="566" text-anchor="middle" fill="#8499aa" font-family="Inter, sans-serif" font-size="12">Pytest + GitHub CI</text>
+
+  <!-- Arrows -->
+  <line x1="278" y1="227" x2="332" y2="227" stroke="#38bdf8" stroke-width="2.5" marker-end="url(#arrowCyan)"/>
+  <line x1="611" y1="227" x2="664" y2="227" stroke="#22d39b" stroke-width="2.5" marker-end="url(#arrowMint)" marker-start="url(#arrowMint)"/>
+  <line x1="813" y1="385" x2="813" y2="451" stroke="#f5b73b" stroke-width="2.5" marker-end="url(#arrowWarn)" marker-start="url(#arrowWarn)"/>
+  <line x1="668" y1="542" x2="615" y2="542" stroke="#38bdf8" stroke-width="2.5" marker-end="url(#arrowCyan)"/>
+  <line x1="336" y1="542" x2="282" y2="542" stroke="#22d39b" stroke-width="2.5" marker-end="url(#arrowMint)"/>
+  <path d="M 473 350 L 473 418 L 163 418 L 163 451" fill="none" stroke="#ff5a36" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arrowCrit)"/>
+
+  <!-- Footer -->
+  <rect x="48" y="672" width="1104" height="76" rx="8" fill="#0b1117" stroke="#1e2f3d"/>
+  <text x="72" y="704" fill="#22d39b" font-family="JetBrains Mono, monospace" font-size="13" font-weight="700">PUBLIC DEPLOYMENT:</text>
+  <text x="242" y="704" fill="#e6eef5" font-family="JetBrains Mono, monospace" font-size="13">https://dispatch-voice.94-237-97-125.sslip.io  ·  wss://dispatch-voice.94-237-97-125.sslip.io/ws/call</text>
+  <text x="72" y="730" fill="#8499aa" font-family="JetBrains Mono, monospace" font-size="12">OPEN SOURCE REPOSITORY (MIT): https://github.com/mevlanayalcin/dispatchzero-twilio</text>
+</svg>
