@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import math
@@ -15,8 +16,9 @@ from typing import Any, Awaitable, Callable, Protocol
 
 from fastapi import WebSocket
 
+from app.voice_copy import MESSAGES, ticket_status
 from app.config import LanguageProfile, Settings
-from app.db import VALID_INCIDENT_RE, DispatchDB
+from app.db import VALID_INCIDENT_RE, VALID_UNIT_TYPES, DispatchDB
 from app.security import (
     hash_token,
     mask_call_sid,
@@ -31,13 +33,44 @@ from app.tools import TOOL_DECLARATIONS, ToolExecutor
 _ANON_VALUES = frozenset({"", "anonymous", "private", "restricted", "unknown", "unavailable"})
 
 
-def _normalize_caller_phone(raw_phone: str, call_sid: str) -> str:
-    """Ensure anonymous, withheld, or non-E.164 callers receive an isolated call-scoped identity."""
+def _normalize_caller_phone(raw_phone: str, call_sid: str, *, allow_unverified_e164: bool = True) -> str:
+    """Assign collision-resistant call-scoped identity to anonymous or unattested callers."""
     cleaned = (raw_phone or "").strip()
+    sid_clean = call_sid.strip() if isinstance(call_sid, str) else ""
     if cleaned.lower() in _ANON_VALUES or not validate_e164(cleaned):
-        suffix = re.sub(r"[^A-Za-z0-9]", "", call_sid)[-8:] or secrets.token_hex(4).upper()
-        return f"ANON-{suffix}"
+        if validate_call_sid(sid_clean):
+            return f"ANON-{sid_clean}"
+        digest = (
+            hashlib.sha256(sid_clean.encode("utf-8", errors="ignore")).hexdigest()[:24].upper()
+            if sid_clean
+            else secrets.token_hex(8).upper()
+        )
+        return f"ANON-{digest}"
+    if not allow_unverified_e164:
+        ident = (
+            sid_clean
+            if validate_call_sid(sid_clean)
+            else (
+                hashlib.sha256(sid_clean.encode("utf-8", errors="ignore")).hexdigest()[:24].upper()
+                if sid_clean
+                else secrets.token_hex(8).upper()
+            )
+        )
+        return f"UNVERIFIED-{ident}"
     return cleaned
+
+
+def _verified_spoken_prefix(full_text: str, claimed_utterance: str) -> str | None:
+    """Verify claimed interrupt text against server-emitted speech without accepting arbitrary client strings."""
+    if not full_text or not claimed_utterance:
+        return None
+    emitted = " ".join(full_text.split())
+    claim = " ".join(claimed_utterance.split())
+    prefix = emitted[:len(claim)]
+    if not claim or prefix.lower() != claim.lower():
+        return None
+    return prefix
+
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +132,8 @@ def _sanitize_tool_hud_result(res: dict[str, Any]) -> dict[str, Any]:
         if k not in res:
             continue
         v = res[k]
+        if k == "unit_type" and (not isinstance(v, str) or v not in VALID_UNIT_TYPES):
+            continue
         if spec == "bool":
             if isinstance(v, bool):
                 safe[k] = v
@@ -209,6 +244,7 @@ class DispatchCallSession:
         self.is_simulator = is_simulator
 
         self.setup_done = False
+        self.ended = False
         self.call_sid = "SIM-UNINIT"
         self.session_id = ""
         self.caller_phone = ""
@@ -218,7 +254,10 @@ class DispatchCallSession:
         self.history: list[dict[str, Any]] = []
         self.active_incident_id: str | None = None
         self.turn_task: asyncio.Task[None] | None = None
-        self.turn_lock = asyncio.Lock()
+        self._handoff_task: asyncio.Task[Any] | None = None
+        self._warmup_task: asyncio.Task[Any] | None = None
+        self._closing = False
+        self.terminal = asyncio.Event()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self.current_spoken_chunks: list[str] = []
         self.pending_handoff_reason: str | None = None
@@ -248,6 +287,11 @@ class DispatchCallSession:
     async def _build_system_prompt(self) -> str:
         lang = self.current_language
         active_incidents = (await asyncio.to_thread(self.db.list_incidents, is_simulator=self.is_simulator, limit=6))[:6]
+        sms_guidance = (
+            "Live SMS is disabled. Do not offer or claim to send an SMS. Offer a spoken ticket summary instead."
+            if not self.is_simulator and self.settings.max_daily_live_sms <= 0 else
+            "Offer an SMS receipt only on request. Explain key 2 for opt-in. Never claim delivery from a simulation or failed tool."
+        )
         incident_brief = "; ".join(
             f"{i['incident_id']} [{i['sector']}/{i['hazard_type']}/{i['severity']}/reports={i['report_count']}/unit={i['assigned_unit_id'] or 'PENDING'}]"
             for i in active_incidents
@@ -255,7 +299,6 @@ class DispatchCallSession:
         return (
             f"You are DispatchZero, a demonstration prototype municipal utility outage triage voice simulator.\n"
             f"IMPORTANT SAFETY NOTICE: No real crews are dispatched. If a caller reports immediate life danger, tell them to call 911 immediately.\n"
-            f"Session phone: {mask_phone(self.caller_phone)}. Call SID: {self.call_sid}.\n"
             f"Active ConversationRelay language: {lang.label} ({lang.code}). Speak strictly in {lang.label}.\n"
             f"STYLE RULES FOR LIVE VOICE CALL:\n"
             f"- Be calm, clear, fast, and concise (2 to 3 short spoken sentences per turn).\n"
@@ -263,7 +306,7 @@ class DispatchCallSession:
             f"- Ask at most ONE direct safety or location question at a time.\n"
             f"- If location or sector is unknown, ask for a street/sector before logging an incident.\n"
             f"- When caller states a location and hazard, you may batch lookup_sector_outages and create_or_merge_incident together "
-            f", then call dispatch_nearest_unit ONCE and send_caller_sms_receipt ONCE with simulated ticket ID and ETA.\n"
+            f", then call dispatch_nearest_unit once. {sms_guidance}\n"
             f"- Clearly refer to units and tickets as simulated demo dispatch records.\n"
             f"Current active grid board snapshot: {incident_brief or 'No active outages'}"
         )
@@ -295,7 +338,7 @@ class DispatchCallSession:
 
     async def handle_message(self, msg: dict[str, Any]) -> None:
         """Route one parsed ConversationRelay WebSocket message."""
-        if not isinstance(msg, dict):
+        if not isinstance(msg, dict) or self.ended or self._closing or self._handoff_task is not None:
             return
         mtype = msg.get("type", "")
         if mtype == "setup":
@@ -324,7 +367,7 @@ class DispatchCallSession:
         direction = "inbound" if self.is_simulator else (_safe_scalar_str(msg.get("direction"), 32) or "inbound")
         if self.is_simulator:
             candidate_sid = f"SIM-{secrets.token_hex(6).upper()}"
-            candidate_phone = f"SIM-{candidate_sid[-8:]}"
+            candidate_phone = f"SIM-{secrets.token_hex(8).upper()}"
             self.caller_attested = False
         elif self.settings.require_twilio_signature:
             raw_sid = _safe_scalar_str(msg.get("callSid"), 64).strip()
@@ -342,24 +385,41 @@ class DispatchCallSession:
             if handshake is None:
                 await self._send_ws_safe({"type": "text", "token": "Expired or replayed call setup token.", "last": True})
                 return
+            # A valid one-use token alone cannot authorize a different setup frame.
+            if (
+                msg.get("to") != handshake["to_phone"]
+                or msg.get("direction") != handshake["direction"]
+                or not handshake["from_phone"]
+                or msg.get("from") != handshake["from_phone"]
+                or msg.get("callSid") != handshake["call_sid"]
+                or not self.settings.twilio_account_sid
+                or msg.get("accountSid") != self.settings.twilio_account_sid
+                or handshake["account_sid"] != self.settings.twilio_account_sid
+            ):
+                await self._send_ws_safe({"type": "text", "token": "Call route not authorized.", "last": True})
+                return
             candidate_sid = handshake["call_sid"]
-            direction = handshake["direction"] or direction
-            if direction.startswith("outbound"):
-                resolved = await asyncio.to_thread(self.db.resolve_outbound_target, candidate_sid)
-                candidate_phone = _normalize_caller_phone(resolved or handshake["to_phone"], candidate_sid)
+            direction = handshake["direction"]
+            service = self.settings.twilio_phone_number
+            if direction == "inbound" and validate_e164(service) and handshake["to_phone"] == service:
+                self.caller_attested = handshake["stir_verstat"] == "TN-Validation-Passed-A"
+                candidate_phone = _normalize_caller_phone(
+                    handshake["from_phone"], candidate_sid, allow_unverified_e164=self.caller_attested
+                )
+            elif direction == "outbound-api" and self.settings.enable_outbound_calls:
+                target = await asyncio.to_thread(self.db.resolve_outbound_target, candidate_sid)
+                if not target or not validate_e164(target) or handshake["to_phone"] != target or handshake["from_phone"] != service:
+                    await self._send_ws_safe({"type": "text", "token": "Call route not authorized.", "last": True})
+                    return
+                candidate_phone = target
                 self.caller_attested = True
             else:
-                candidate_phone = _normalize_caller_phone(handshake["from_phone"], candidate_sid)
-                self.caller_attested = handshake["stir_verstat"] == "TN-Validation-Passed-A"
+                await self._send_ws_safe({"type": "text", "token": "Call route not authorized.", "last": True})
+                return
         else:
-            raw_sid = _safe_scalar_str(msg.get("callSid"), 64).strip()
-            candidate_sid = raw_sid or f"CA-{secrets.token_hex(8).upper()}"
-            if direction.startswith("outbound"):
-                resolved = await asyncio.to_thread(self.db.resolve_outbound_target, candidate_sid)
-                candidate_phone = _normalize_caller_phone(resolved or _safe_scalar_str(msg.get("to"), 32), candidate_sid)
-            else:
-                candidate_phone = _normalize_caller_phone(_safe_scalar_str(msg.get("from"), 32), candidate_sid)
-            self.caller_attested = True
+            # The unsigned development transport is exclusively /ws/sim.
+            await self._send_ws_safe({"type": "text", "token": "Signed phone session required.", "last": True})
+            return
         ok = await asyncio.to_thread(
             self.db.upsert_call,
             call_sid=candidate_sid,
@@ -379,7 +439,11 @@ class DispatchCallSession:
         self.call_sid = candidate_sid
         self.session_id = candidate_session
         self.caller_phone = candidate_phone
-        self.board_generation = await asyncio.to_thread(self.db.get_board_generation)
+        call = await asyncio.to_thread(self.db.get_call, candidate_sid, include_simulator=True)
+        if not call:
+            self.setup_done = False
+            return
+        self.board_generation = call["board_generation"]
         await asyncio.to_thread(
             self.db.log_call_event,
             self.call_sid,
@@ -387,7 +451,7 @@ class DispatchCallSession:
             {"callSid": mask_call_sid(self.call_sid), "direction": direction, "isSimulator": self.is_simulator},
         )
         if hasattr(self.llm, "warmup"):
-            self._spawn_bg(self.llm.warmup())
+            self._warmup_task = self._spawn_bg(self.llm.warmup())
         await self._emit_hud(
             "call_setup",
             {
@@ -412,9 +476,12 @@ class DispatchCallSession:
         if not text:
             return
         if self.completed_turns >= 40:
+            self.ended = True
             await self._cancel_active_turn()
-            await self._send_text_utterance("Demo session turn limit reached. Hang up and reconnect to start a fresh test.")
+            await self._send_text_utterance(MESSAGES[self.current_language.code]["limit"])
             await self._send_ws_safe({"type": "end", "handoffData": json.dumps({"reasonCode": "turn-limit"})})
+            self.terminal.set()
+            await self._emit_hud("call_ended", {"reasonCode": "turn-limit"})
             return
         self.completed_turns += 1
 
@@ -427,11 +494,13 @@ class DispatchCallSession:
         await self._emit_hud("caller_final", {"text": text, "turnState": turn_state})
 
         await self._cancel_active_turn()
-        self.turn_seq += 1
+        if self.ended or self._handoff_task is not None:
+            return
         seq = self.turn_seq
         self.turn_task = asyncio.create_task(self._run_prompt_turn(text, seq))
 
     async def _cancel_active_turn(self) -> None:
+        self.turn_seq += 1
         if self.turn_task and not self.turn_task.done():
             self.turn_task.cancel()
             try:
@@ -459,6 +528,9 @@ class DispatchCallSession:
                     if not str(parts[0].get("text") or "").strip():
                         parts[0]["text"] = "[Interrupted before reply started]"
 
+        def turn_is_current() -> bool:
+            return seq == self.turn_seq and not self.ended and not self._closing and self._handoff_task is None
+
         async def _execute_tool_side_effects(name: str, args: dict[str, Any]) -> dict[str, Any]:
             res = await self.tool_executor.execute(
                 name,
@@ -466,12 +538,18 @@ class DispatchCallSession:
                 self.caller_phone,
                 call_sid=self.call_sid,
                 board_generation=self.board_generation,
+                caller_attested=self.caller_attested,
             )
             raw_inc = res.get("incident_id")
-            if res.get("ok") is True and isinstance(raw_inc, str) and VALID_INCIDENT_RE.fullmatch(raw_inc):
-                self.active_incident_id = raw_inc
-                await asyncio.to_thread(self.db.update_call_metrics, self.call_sid, incident_id=self.active_incident_id)
-            if res.get("trigger_handoff"):
+            if (turn_is_current() and res.get("ok") is True
+                    and isinstance(raw_inc, str) and VALID_INCIDENT_RE.fullmatch(raw_inc)):
+                linked = await asyncio.to_thread(
+                    self.db.update_call_metrics, self.call_sid, incident_id=raw_inc,
+                    expected_board_generation=self.board_generation, turn_is_current=turn_is_current,
+                )
+                if linked and turn_is_current():
+                    self.active_incident_id = raw_inc
+            if turn_is_current() and res.get("ok") is True and res.get("trigger_handoff"):
                 self.pending_handoff_reason = _safe_scalar_str(res.get("reason"), 120) or "Supervisor transfer"
             await asyncio.to_thread(
                 self.db.log_call_event,
@@ -486,6 +564,8 @@ class DispatchCallSession:
             return res
 
         async def _run_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+            if not turn_is_current():
+                raise asyncio.CancelledError
             task = self._spawn_bg(_execute_tool_side_effects(name, args))
             return await asyncio.shield(task)
 
@@ -504,10 +584,6 @@ class DispatchCallSession:
                     if seq != self.turn_seq:
                         return
                     if event.kind == "text" and event.text:
-                        self.current_spoken_chunks.append(event.text)
-                        spoken_so_far = "".join(self.current_spoken_chunks)
-                        self._last_model_text = spoken_so_far
-                        self.history[model_turn_idx]["parts"][0]["text"] = spoken_so_far
                         await self._send_ws(
                             {
                                 "type": "text",
@@ -517,6 +593,10 @@ class DispatchCallSession:
                                 "preemptible": False,
                             }
                         )
+                        self.current_spoken_chunks.append(event.text)
+                        spoken_so_far = "".join(self.current_spoken_chunks)
+                        self._last_model_text = spoken_so_far
+                        self.history[model_turn_idx]["parts"][0]["text"] = spoken_so_far
                         if ttft_ms is None and event.ttft_ms is not None:
                             ttft_ms = event.ttft_ms
                         await self._emit_hud(
@@ -529,12 +609,7 @@ class DispatchCallSession:
                     elif event.kind == "done":
                         full_spoken = "".join(self.current_spoken_chunks).strip()
                         if not full_spoken:
-                            fallback = (
-                                "This is a demonstration prototype and no real crew is dispatched; "
-                                "dial 911 for real emergencies, or state your street address or sector."
-                            )
-                            self.history[model_turn_idx]["parts"][0]["text"] = fallback
-                            self._last_model_text = fallback
+                            fallback = MESSAGES[self.current_language.code]["retry"]
                             await self._send_ws(
                                 {
                                     "type": "text",
@@ -544,6 +619,9 @@ class DispatchCallSession:
                                     "preemptible": False,
                                 }
                             )
+                            self.history[model_turn_idx]["parts"][0]["text"] = fallback
+                            self._last_model_text = fallback
+                            self.current_spoken_chunks.append(fallback)
                             full_spoken = fallback
                         final_ttft = _safe_optional_float(event.ttft_ms) or _safe_optional_float(ttft_ms)
                         final_total = _safe_optional_float(event.total_ms)
@@ -562,20 +640,16 @@ class DispatchCallSession:
                             },
                         )
                         if self.pending_handoff_reason:
-                            reason = self.pending_handoff_reason
-                            self.pending_handoff_reason = None
                             await self._end_handoff(
                                 reason_code="supervisor-escalation",
-                                reason=reason,
+                                reason=self.pending_handoff_reason,
                             )
+                        return
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.exception("Dispatch turn error: %s", exc)
-            err_reply = (
-                "DispatchZero demonstration AI is temporarily unavailable. "
-                "For any real life-safety emergency, hang up and dial 911 immediately."
-            )
+            logger.error("Dispatch turn error (%s)", type(exc).__name__)
+            err_reply = MESSAGES[self.current_language.code]["offline"]
             self.history[model_turn_idx]["parts"][0]["text"] = err_reply
             self._last_model_text = err_reply
             await self._send_ws_safe(
@@ -594,7 +668,6 @@ class DispatchCallSession:
             _ensure_nonempty_model_turn()
 
     async def _on_interrupt(self, msg: dict[str, Any]) -> None:
-        self.turn_seq += 1
         was_active = self._active_model_turn_idx is not None
         await self._cancel_active_turn()
         utterance = _safe_scalar_str(msg.get("utteranceUntilInterrupt"), 240).strip()
@@ -607,13 +680,17 @@ class DispatchCallSession:
             and 0 <= target_idx < len(self.history)
             and self.history[target_idx].get("role") == "model"
         ):
-            norm_utt = " ".join(utterance.lower().split())
-            norm_full = " ".join(self._last_model_text.lower().split())
-            if was_active or (norm_utt and norm_full.startswith(norm_utt[: min(len(norm_utt), 40)])):
+            spoken_ref = "".join(self.current_spoken_chunks) if was_active else self._last_model_text
+            verified = _verified_spoken_prefix(spoken_ref, utterance)
+            if verified is not None:
+                self._last_model_text = verified
+                self.history[target_idx]["parts"] = [{"text": verified}]
+            elif was_active:
                 self.history[target_idx]["parts"] = [
-                    {"text": utterance if utterance else "[Caller barged in before speech started]"}
+                    {"text": spoken_ref.strip() or "[Caller barged in before speech started]"}
                 ]
 
+        self._last_model_turn_idx = None
         await asyncio.to_thread(self.db.update_call_metrics, self.call_sid, barge_in_delta=1)
         await asyncio.to_thread(
             self.db.log_call_event,
@@ -636,27 +713,10 @@ class DispatchCallSession:
 
         if digit == "0":
             await self._cancel_active_turn()
-            handoff_allowed = bool(self.settings.supervisor_phone_number) and not self.is_simulator and validate_e164(self.settings.supervisor_phone_number)
-            if handoff_allowed:
-                ok_xfer, _ = await asyncio.to_thread(self.db.reserve_transfer_slot, self.caller_phone)
-                handoff_allowed = ok_xfer
-            if handoff_allowed:
-                handoff_text = "Connecting you now to an on-duty demonstration shift supervisor. Please hold."
-                await self._send_text_utterance(handoff_text)
-                self.pending_handoff_reason = None
-                await self._end_handoff(
-                    reason_code="dtmf-supervisor-handoff",
-                    reason="Caller pressed 0 for live supervisor",
-                )
-            else:
-                ticket_note = (
-                    f" Simulated ticket {self.active_incident_id} remains on the board."
-                    if self.active_incident_id
-                    else ""
-                )
-                await self._send_text_utterance(
-                    f"No live supervisor line is available right now in this demonstration prototype; dial 911 for real emergencies.{ticket_note}"
-                )
+            await self._end_handoff(
+                reason_code="dtmf-supervisor-handoff",
+                reason="Caller pressed 0 for live supervisor",
+            )
             return
 
         if digit == "1":
@@ -664,21 +724,24 @@ class DispatchCallSession:
             target = None
             if self.active_incident_id:
                 target = await asyncio.to_thread(
-                    self.db.get_incident, self.active_incident_id, is_simulator=self.is_simulator
+                    self.db.get_incident,
+                    self.active_incident_id,
+                    is_simulator=self.is_simulator,
+                    expected_board_generation=self.board_generation,
                 )
             if target:
-                status_msg = (
-                    f"Simulated ticket {target['incident_id']} in {target['sector']} is {target['status']}, "
-                    f"assigned unit {target['assigned_unit_id'] or 'pending assignment'}."
-                )
+                status_msg = ticket_status(self.current_language.code, target)
             else:
                 self.active_incident_id = None
-                status_msg = "No simulated ticket is linked to this call yet. State your street address or sector."
+                status_msg = MESSAGES[self.current_language.code]["empty"]
             await self._send_text_utterance(status_msg)
             return
 
         if digit == "2":
             await self._cancel_active_turn()
+            if not self.is_simulator and self.settings.max_daily_live_sms <= 0:
+                await self._send_text_utterance(MESSAGES[self.current_language.code]["sms_disabled"])
+                return
             if not self.is_simulator and self.caller_attested and validate_outbound_phone(self.caller_phone):
                 await asyncio.to_thread(
                     self.db.record_sms_opt_in,
@@ -687,11 +750,11 @@ class DispatchCallSession:
                     "dtmf_2_caller_opt_in",
                 )
                 await self._send_text_utterance(
-                    "SMS receipt opt-in recorded for your phone number on this demonstration call."
+                    MESSAGES[self.current_language.code]["consent"]
                 )
             else:
                 await self._send_text_utterance(
-                    "Live SMS opt-in requires a verified US or Canada voice caller ID or operator outbound confirmation. Simulator receipts remain simulated."
+                    MESSAGES[self.current_language.code]["no_sms"]
                 )
             return
 
@@ -717,12 +780,7 @@ class DispatchCallSession:
             await self._send_ws(config_msg)
             await asyncio.to_thread(self.db.update_call_metrics, self.call_sid, language=lang.code)
             await self._emit_hud("config_updated", {"language": lang.code, "voice": lang.voice})
-            greetings = {
-                "en-US": "Language switched to English. How can DispatchZero help?",
-                "es-US": "Idioma cambiado a espanol. Cual es su emergencia y direccion?",
-                "tr-TR": "Dil Turkceye gecirildi. Lutfen adresinizi ve acil durumu soyleyin.",
-            }
-            await self._send_text_utterance(greetings[lang.code])
+            await self._send_text_utterance(MESSAGES[lang.code]["greeting"])
             return
 
     async def _send_text_utterance(self, text: str) -> None:
@@ -740,31 +798,58 @@ class DispatchCallSession:
         await self._emit_hud("agent_done", {"fullText": text})
 
     async def _end_handoff(self, reason_code: str, reason: str) -> None:
-        if self.active_incident_id is not None:
-            inc = await asyncio.to_thread(
-                self.db.get_incident, self.active_incident_id, is_simulator=self.is_simulator
+        """Once started, transfer commitment and end delivery belong to the session."""
+        if self.ended or self._closing or not self.setup_done:
+            return
+        if self._handoff_task is None:
+            self.pending_handoff_reason = reason
+            self._handoff_task = self._spawn_bg(self._deliver_handoff(reason_code, reason))
+        await asyncio.shield(self._handoff_task)
+
+    async def _deliver_handoff(self, reason_code: str, reason: str) -> None:
+        try:
+            target = self.settings.supervisor_phone_number
+            incident_id = self.active_incident_id
+            authorized = not self.is_simulator and validate_e164(target) and await asyncio.to_thread(
+                self.db.grant_transfer_authorization, self.call_sid, incident_id or "GENERAL",
+                reason_code, target, expected_board_generation=self.board_generation,
             )
-            if inc is None:
-                self.active_incident_id = None
-        handoff_obj: dict[str, Any] = {
-            "reasonCode": reason_code,
-            "reason": reason,
-            "callerPhone": mask_phone(self.caller_phone),
-        }
-        if self.active_incident_id is not None:
-            handoff_obj["incidentId"] = self.active_incident_id
-        handoff_payload = json.dumps(handoff_obj)
-        await asyncio.to_thread(self.db.update_call_metrics, self.call_sid, status="HANDED_OFF", ended=True)
-        await self._send_ws_safe({"type": "end", "handoffData": handoff_payload})
-        await self._emit_hud("call_ended", {"reasonCode": str(reason_code)[:48]})
+            if not authorized:
+                # A rejected reservation is terminal for this request, not for the call.
+                self.pending_handoff_reason = None
+                await self._send_text_utterance(
+                    MESSAGES[self.current_language.code]["no_supervisor"]
+                )
+                return
+            self.ended = True
+            handoff = {"reasonCode": reason_code, "reason": reason, "callerPhone": mask_phone(self.caller_phone)}
+            if incident_id:
+                handoff["incidentId"] = incident_id
+            if reason_code == "dtmf-supervisor-handoff":
+                with contextlib.suppress(Exception):
+                    async with asyncio.timeout(2):
+                        await self._send_text_utterance(
+                            MESSAGES[self.current_language.code]["transfer"]
+                        )
+            # Never retry a possibly delivered end frame.
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(3):
+                    await self._send_ws_safe({"type": "end", "handoffData": json.dumps(handoff)})
+            self.pending_handoff_reason = None
+            self.terminal.set()
+            await self._emit_hud("call_ended", {"reasonCode": reason_code})
+        finally:
+            self._handoff_task = None
 
     async def close(self) -> None:
+        self._closing = True
         await self._cancel_active_turn()
-        for task in list(self._bg_tasks):
-            try:
-                await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
-            except Exception:
-                pass
+        if self._warmup_task is not None:
+            self._warmup_task.cancel()
+        # Do not cancel to_thread reservations or receipt writes. The worker would
+        # keep running after its awaiter disappeared. Network operations have deadlines.
+        if self._bg_tasks:
+            await asyncio.shield(asyncio.gather(*self._bg_tasks, return_exceptions=True))
         if self.setup_done and self.call_sid != "SIM-UNINIT":
             status = await asyncio.to_thread(self.db.get_call_status, self.call_sid)
             if status != "HANDED_OFF":

@@ -137,11 +137,8 @@ class SlidingWindowRateLimiter:
             if bucket is None:
                 if len(self._hits) >= self.max_keys:
                     self._prune_locked(cutoff)
-                    while len(self._hits) >= self.max_keys:
-                        oldest_key = next(iter(self._hits), None)
-                        if oldest_key is None:
-                            break
-                        self._hits.pop(oldest_key, None)
+                    if len(self._hits) >= self.max_keys:
+                        return False
                 bucket = deque()
                 self._hits[key] = bucket
             if len(bucket) >= self.max_requests:

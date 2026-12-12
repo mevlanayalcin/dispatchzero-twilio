@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from urllib.parse import urlsplit
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -24,7 +26,7 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
-    public_base_url: str = "https://dispatch-voice.94-237-97-125.sslip.io"
+    public_base_url: str = ""
     port: int = 3120
     db_path: str = "./data/dispatchzero.db"
 
@@ -49,27 +51,53 @@ class Settings(BaseSettings):
     outbound_rate_limit_window_sec: int = 300
     max_daily_outbound_calls: int = 20
     outbound_dest_cooldown_sec: int = 120
-    max_daily_live_sms: int = 20
+    max_daily_live_sms: int = 0
     sms_dest_cooldown_sec: int = 120
 
     voice_en_us: str = "UgBBYS2sOqTuMpoF3BR0-v4_turbo"
     voice_es_us: str = "uDhfdG2VwEjWZ4JYzggn-v4_turbo"
     voice_tr_tr: str = "IuRRIAcbQK5AQk1XevPj-v4_turbo"
 
+    def resolve_public_base_url(self) -> str:
+        """Pin callbacks and the simulator to one configured origin at startup."""
+        base = self.public_base_url.strip()
+        live = self.require_twilio_signature or self.enable_outbound_calls
+        if not base:
+            if live:
+                raise ValueError(
+                    "PUBLIC_BASE_URL is required when REQUIRE_TWILIO_SIGNATURE or "
+                    "ENABLE_OUTBOUND_CALLS is enabled."
+                )
+            return f"http://127.0.0.1:{self.port}"
+
+        error = "PUBLIC_BASE_URL must be an HTTPS origin without credentials, path, query or fragment."
+        try:
+            parsed = urlsplit(base)
+            port = parsed.port
+        except ValueError:
+            raise ValueError(error) from None
+        local_http = not live and parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+        if (
+            (parsed.scheme != "https" and not local_http)
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.path not in ("", "/")
+            or port == 0
+            or parsed.netloc.endswith(":")
+            or any(c.isspace() or c in "\\?#" for c in base)
+        ):
+            raise ValueError(error)
+        return f"{parsed.scheme}://{parsed.netloc}"
+
     @property
     def ws_url(self) -> str:
         """Public WebSocket URL advertised in `<ConversationRelay>` TwiML."""
-        base = self.public_base_url.rstrip("/")
-        if base.startswith("https://"):
-            return "wss://" + base[len("https://") :] + "/ws/call"
-        if base.startswith("http://"):
-            return "ws://" + base[len("http://") :] + "/ws/call"
-        return f"wss://{base}/ws/call"
+        return self.resolve_public_base_url().replace("http", "ws", 1) + "/ws/call"
 
     @property
     def connect_action_url(self) -> str:
         """Public HTTPS callback URL for `<Connect action=...>`."""
-        return f"{self.public_base_url.rstrip('/')}/connect-action"
+        return f"{self.resolve_public_base_url()}/connect-action"
 
     @property
     def language_profiles(self) -> list[LanguageProfile]:
@@ -92,7 +120,7 @@ class Settings(BaseSettings):
                 voice=self.voice_es_us,
                 transcription_provider="Deepgram",
                 speech_model="nova-3-general",
-                hints=f"fuga de gas,cable caido,transformador,{shared_hints}",
+                hints=f"fuga de gas,cable caído,transformador,{shared_hints}",
             ),
             LanguageProfile(
                 code="tr-TR",
@@ -101,7 +129,7 @@ class Settings(BaseSettings):
                 voice=self.voice_tr_tr,
                 transcription_provider="Deepgram",
                 speech_model="nova-3-general",
-                hints=f"gaz kacagi,trafo,elektrik kesintisi,{shared_hints}",
+                hints=f"gaz kaçağı,trafo,elektrik kesintisi,{shared_hints}",
             ),
         ]
 

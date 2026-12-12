@@ -13,15 +13,17 @@ from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from urllib.parse import parse_qsl
 from xml.sax.saxutils import escape, quoteattr
 
 import httpx
+from anyio import CancelScope
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from app.config import Settings
-from app.cr_protocol import DispatchCallSession
+from app.cr_protocol import DispatchCallSession, _sanitize_tool_hud_result
 from app.db import VALID_INCIDENT_RE, DispatchDB
 from app.llm import VertexStreamingClient
 from app.security import (
@@ -38,7 +40,7 @@ from app.security import (
     verify_twilio_signature,
     verify_websocket_twilio_signature,
 )
-from app.tools import ToolExecutor
+from app.tools import TOOL_DECLARATIONS, ToolExecutor
 
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
@@ -47,22 +49,72 @@ _VALID_TWILIO_CA_SID_RE = re.compile(r"^CA[0-9a-fA-F]{32}$", re.ASCII)
 _ALLOWED_CALL_STATUSES = frozenset({"queued", "ringing", "in-progress", "completed", "busy", "failed", "no-answer", "canceled"})
 _ALLOWED_REASON_CODES = frozenset({"supervisor-escalation", "dtmf-supervisor-handoff", "completed"})
 _MAX_WEBHOOK_BODY_BYTES = 16_384
+_PUBLIC_HUD_EVENT_TYPES = frozenset(
+    {"call_setup", "tool_call", "dtmf", "config_updated", "barge_in", "call_ended", "call_disconnected", "board_updated"}
+)
 
 
-async def _read_bounded_form(request: Request, max_bytes: int = _MAX_WEBHOOK_BODY_BYTES) -> dict[str, str]:
-    """Enforce strict request body limit before Starlette parses form parameters."""
+async def _read_bounded_bytes(request: Request, max_bytes: int = _MAX_WEBHOOK_BODY_BYTES) -> bytes:
+    """Enforce strict byte cap incrementally over request.stream() before buffering or parsing."""
     raw_len = request.headers.get("content-length")
     if raw_len is not None:
         try:
             if int(raw_len) > max_bytes:
-                raise HTTPException(status_code=413, detail="Webhook payload too large")
+                raise HTTPException(status_code=413, detail="Request payload too large")
         except ValueError:
             raise HTTPException(status_code=400, detail="Invalid Content-Length") from None
-    body = await request.body()
-    if len(body) > max_bytes:
-        raise HTTPException(status_code=413, detail="Webhook payload too large")
-    form = await request.form()
-    return {str(k): str(v) for k, v in form.items()}
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(status_code=413, detail="Request payload too large")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def _read_bounded_form(request: Request, max_bytes: int = _MAX_WEBHOOK_BODY_BYTES) -> dict[str, str]:
+    """Read URL-encoded form body incrementally under cap and reject duplicate parameters."""
+    raw = await _read_bounded_bytes(request, max_bytes=max_bytes)
+    try:
+        decoded = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise HTTPException(status_code=400, detail="Invalid UTF-8 form body") from None
+    params: dict[str, str] = {}
+    for k, v in parse_qsl(decoded, keep_blank_values=True, strict_parsing=False):
+        if k in params:
+            raise HTTPException(status_code=400, detail="Duplicate form parameter rejected")
+        params[k] = v
+    return params
+
+
+def _public_hud_event(payload: dict[str, Any]) -> str | None:
+    """Build sanitized public HUD event string excluding transcripts, sessionIds, and diagnostics."""
+    ev_type = payload.get("type")
+    if ev_type not in _PUBLIC_HUD_EVENT_TYPES:
+        return None
+    clean: dict[str, Any] = {
+        "type": ev_type,
+    }
+    for key in ("callSid", "callerPhone", "language", "ts"):
+        if key in payload:
+            clean[key] = payload[key]
+    choices = {
+        "digit": "0123456789*#",
+        "callType": ("WEB_SIMULATOR", "PSTN", "SIP"),
+        "direction": ("inbound", "outbound", "outbound-api", "outbound-dial"),
+        "reasonCode": _ALLOWED_REASON_CODES | {"turn-limit"},
+        "tool": {item["name"] for item in TOOL_DECLARATIONS} | {"admin_reset_board"},
+    }
+    for key, allowed in choices.items():
+        value = payload.get(key)
+        if isinstance(value, str) and value in allowed and (key != "digit" or len(value) == 1):
+            clean[key] = value
+    if ev_type == "tool_call" and isinstance(payload.get("result"), dict):
+        clean["result"] = _sanitize_tool_hud_result(payload["result"])
+    elif ev_type == "barge_in" and "durationUntilInterruptMs" in payload:
+        clean["durationUntilInterruptMs"] = payload["durationUntilInterruptMs"]
+    return json.dumps(clean)
 
 
 def _resolve_app_revision() -> str:
@@ -93,9 +145,10 @@ class OutboundCallRequest(BaseModel):
 
 
 class _HudClient:
-    def __init__(self, ws: WebSocket, max_queue_size: int, client_ip: str = "unknown") -> None:
+    def __init__(self, ws: WebSocket, max_queue_size: int, client_ip: str = "unknown", *, operator_authorized: bool = False) -> None:
         self.ws = ws
         self.client_ip = client_ip
+        self.operator_authorized = operator_authorized
         self.queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=max_queue_size)
         self.task: asyncio.Task[None] | None = None
 
@@ -127,7 +180,8 @@ class HubManager:
         self._pending_clients = 0
         self._pending_by_ip: dict[str, int] = {}
         self._seq = 0
-        self._history: deque[tuple[int, str]] = deque(maxlen=max(1, max_queue_size - 1))
+        self._last_state_seq = 0
+        self._history: deque[tuple[int, str, str | None]] = deque(maxlen=max(1, max_queue_size - 1))
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
     @property
@@ -176,16 +230,23 @@ class HubManager:
             pass
 
     def _enqueue_all_locked(self, payload: dict[str, Any]) -> None:
-        encoded = json.dumps(payload)
+        full_encoded = json.dumps(payload)
+        pub_encoded = _public_hud_event(payload)
         self._seq += 1
-        self._history.append((self._seq, encoded))
+        if payload.get("type") in {"call_setup", "config_updated", "call_ended", "call_disconnected",
+                                    "tool_call", "board_updated", "agent_done", "barge_in"}:
+            self._last_state_seq = self._seq
+        self._history.append((self._seq, full_encoded, pub_encoded))
         for client in list(self._clients.values()):
+            item = full_encoded if client.operator_authorized else pub_encoded
+            if item is None:
+                continue
             try:
-                client.queue.put_nowait(encoded)
+                client.queue.put_nowait(item)
             except asyncio.QueueFull:
                 self._evict_locked(client)
 
-    async def connect(self, ws: WebSocket, client_ip: str = "unknown") -> bool:
+    async def connect(self, ws: WebSocket, client_ip: str = "unknown", *, operator_authorized: bool = False) -> bool:
         await ws.accept()
         rejected = False
         async with self._lock:
@@ -194,7 +255,7 @@ class HubManager:
             ):
                 rejected = True
             else:
-                client = _HudClient(ws, self._max_queue_size, client_ip=client_ip)
+                client = _HudClient(ws, self._max_queue_size, client_ip=client_ip, operator_authorized=operator_authorized)
                 self._clients[ws] = client
                 client.task = asyncio.create_task(self._pump(client))
         if rejected:
@@ -207,6 +268,8 @@ class HubManager:
         ws: WebSocket,
         snapshot_builder: Callable[[], dict[str, Any]],
         client_ip: str = "unknown",
+        *,
+        operator_authorized: bool = False,
     ) -> bool:
         await ws.accept()
         reserved = False
@@ -215,30 +278,40 @@ class HubManager:
                 client_ip != "unknown" and self._count_ip_locked(client_ip) >= self._max_clients_per_ip
             ):
                 full = True
-                snap_start_seq = self._seq
             else:
                 full = False
                 self._pending_clients += 1
                 self._pending_by_ip[client_ip] = self._pending_by_ip.get(client_ip, 0) + 1
                 reserved = True
-                snap_start_seq = self._seq
         if full:
             await _safe_close_ws(ws)
             return False
         try:
-            snap = await asyncio.to_thread(snapshot_builder)
-            snap_text = json.dumps(snap)
-            overflowed = False
-            async with self._lock:
-                client = _HudClient(ws, self._max_queue_size, client_ip=client_ip)
-                try:
-                    client.queue.put_nowait(snap_text)
-                    for ev_seq, ev_text in self._history:
-                        if ev_seq > snap_start_seq:
-                            client.queue.put_nowait(ev_text)
-                except asyncio.QueueFull:
-                    overflowed = True
-                if not overflowed:
+            for _attempt in range(3):
+                async with self._lock:
+                    snap_start_seq = self._seq
+                snap = await asyncio.to_thread(snapshot_builder)
+                snap_text = json.dumps(snap)
+                async with self._lock:
+                    min_retained = self._history[0][0] if self._history else self._seq + 1
+                    if self._last_state_seq > snap_start_seq or min_retained > snap_start_seq + 1:
+                        # Replay only transient events across a stable board watermark.
+                        continue
+                    client = _HudClient(ws, self._max_queue_size, client_ip=client_ip, operator_authorized=operator_authorized)
+                    overflowed = False
+                    try:
+                        client.queue.put_nowait(snap_text)
+                        for ev_seq, full_encoded, pub_encoded in self._history:
+                            if ev_seq <= snap_start_seq:
+                                continue
+                            item = full_encoded if operator_authorized else pub_encoded
+                            if item is None:
+                                continue
+                            client.queue.put_nowait(item)
+                    except asyncio.QueueFull:
+                        overflowed = True
+                    if overflowed:
+                        break
                     self._clients[ws] = client
                     client.task = asyncio.create_task(self._pump(client))
                     self._pending_clients = max(0, self._pending_clients - 1)
@@ -248,10 +321,14 @@ class HubManager:
                     else:
                         self._pending_by_ip.pop(client_ip, None)
                     reserved = False
-            if overflowed:
-                await _safe_close_ws(ws)
-                return False
-            return True
+                    return True
+            else:
+                try:
+                    await asyncio.wait_for(ws.send_text(json.dumps({"type": "resync_required"})), timeout=1.0)
+                except Exception:
+                    pass
+            await _safe_close_ws(ws)
+            return False
         except Exception:
             await _safe_close_ws(ws)
             return False
@@ -305,10 +382,18 @@ def create_app(
     llm_override: Any | None = None,
 ) -> FastAPI:
     """Application factory supporting live Vertex AI and offline test doubles."""
-    cfg = settings or Settings()
+    cfg = settings.model_copy() if settings is not None else Settings()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        cfg.public_base_url = cfg.resolve_public_base_url()
+        if cfg.require_twilio_signature:
+            if not validate_e164(cfg.twilio_phone_number) or cfg.twilio_phone_number.strip() != cfg.twilio_phone_number:
+                raise ValueError("TWILIO_PHONE_NUMBER must be the project line in E.164 format for signed calls.")
+            if not cfg.twilio_auth_token.strip():
+                raise ValueError("TWILIO_AUTH_TOKEN is required for signed calls.")
+            if not re.fullmatch(r"AC[0-9a-fA-F]{32}", cfg.twilio_account_sid):
+                raise ValueError("TWILIO_ACCOUNT_SID is required for signed calls.")
         if cfg.require_twilio_signature and (cfg.enable_outbound_calls or bool(cfg.outbound_operator_token.strip())) and len(cfg.outbound_operator_token.strip()) < 24:
             raise ValueError("OUTBOUND_OPERATOR_TOKEN must be at least 24 characters when signature verification and outbound calling or operator auth are enabled.")
 
@@ -342,7 +427,14 @@ def create_app(
         app.state.op_auth_limiter = op_auth_limiter
         app.state.sim_lock = asyncio.Lock()
         app.state.sim_active = {"total": 0, "by_ip": {}}
-        app.state.board_cache = {"ts": 0.0, "payload": None, "lock": asyncio.Lock()}
+        app.state.call_lock = asyncio.Lock()
+        app.state.call_active = {"total": 0}
+        app.state.board_cache = {
+            "epoch": 0,
+            "public": {"ts": 0.0, "payload": None, "fill_lock": asyncio.Lock()},
+            "operator": {"ts": 0.0, "payload": None, "fill_lock": asyncio.Lock()},
+            "lock": asyncio.Lock(),
+        }
         try:
             yield
         finally:
@@ -366,6 +458,9 @@ def create_app(
             "ws_url": cfg.ws_url,
             "vertex_configured": bool(getattr(llm, "configured", True)),
             "twilio_rest_configured": cfg.twilio_rest_configured,
+            "live_sms_enabled": bool(cfg.twilio_rest_configured and cfg.max_daily_live_sms > 0),
+            "simulator_available": not (cfg.require_twilio_signature or cfg.enable_outbound_calls),
+            "outbound_available": bool(cfg.enable_outbound_calls and cfg.twilio_rest_configured and cfg.outbound_operator_token.strip()),
             "incidents_count": incidents_count,
             "units_count": units_count,
         }
@@ -383,25 +478,61 @@ def create_app(
         db: DispatchDB = request.app.state.db
         raw_sid = str(params.get("CallSid") or "").strip()
         from_phone = str(params.get("From") or "").strip()[:32]
-        to_phone = str(params.get("To") or "").strip()[:32]
+        to_phone = str(params.get("To") or "")[:32]
         direction = str(params.get("Direction") or "inbound").strip()[:32] or "inbound"
         stir_verstat = str(params.get("StirVerstat") or "").strip()[:64]
 
+        ws_param_xml = ""
+        now_ts = int(time.time())
         if cfg.require_twilio_signature:
-            call_key = raw_sid or f"ANON-{int(time.time() * 1000)}"
-            ok_inb, _ = await asyncio.to_thread(db.reserve_inbound_call, call_key, from_phone)
+            if not validate_call_sid(raw_sid):
+                return Response(
+                    content='<?xml version="1.0" encoding="UTF-8"?>\n<Response>\n  <Reject reason="busy" />\n</Response>\n',
+                    media_type="text/xml",
+                )
+            account_sid = params.get("AccountSid")
+            if not account_sid or account_sid != cfg.twilio_account_sid:
+                return Response('<Response><Reject reason="busy" /></Response>', media_type="text/xml")
+            if not from_phone or from_phone != params.get("From") or raw_sid != params.get("CallSid"):
+                return Response('<Response><Reject reason="busy" /></Response>', media_type="text/xml")
+            direction = str(params.get("Direction") or "")
+            if direction == "inbound":
+                permitted = validate_e164(cfg.twilio_phone_number) and to_phone == cfg.twilio_phone_number
+            elif direction == "outbound-api" and cfg.enable_outbound_calls:
+                target = await asyncio.to_thread(db.resolve_outbound_target, raw_sid)
+                permitted = bool(target and to_phone == target and from_phone == cfg.twilio_phone_number)
+            else:
+                permitted = False
+            if not permitted:
+                return Response('<Response><Reject reason="busy" /></Response>', media_type="text/xml")
+            exp_ts = now_ts + 300
+            ws_token = mint_ws_setup_token(cfg.twilio_auth_token, raw_sid, exp_ts) if cfg.twilio_auth_token else ""
+            ok_inb, admit_status, issued_exp = await asyncio.to_thread(
+                db.admit_and_issue_twiml_handshake,
+                raw_sid,
+                from_phone,
+                to_phone,
+                direction,
+                stir_verstat,
+                hash_token(ws_token) if ws_token else "",
+                exp_ts,
+                now_ts,
+                service_phone=cfg.twilio_phone_number, account_sid=cfg.twilio_account_sid,
+            )
             if not ok_inb:
                 return Response(
                     content='<?xml version="1.0" encoding="UTF-8"?>\n<Response>\n  <Reject reason="busy" />\n</Response>\n',
                     media_type="text/xml",
                 )
-
-        ws_param_xml = ""
-        if cfg.twilio_auth_token and validate_call_sid(raw_sid):
-            exp_ts = int(time.time()) + 300
+            if cfg.twilio_auth_token:
+                if admit_status == "reused" and issued_exp != exp_ts:
+                    ws_token = mint_ws_setup_token(cfg.twilio_auth_token, raw_sid, issued_exp)
+                ws_param_xml = f'\n      <Parameter name="wsToken" value={quoteattr(ws_token)} />'
+        elif cfg.twilio_auth_token and validate_call_sid(raw_sid):
+            exp_ts = now_ts + 300
             ws_token = mint_ws_setup_token(cfg.twilio_auth_token, raw_sid, exp_ts)
-            await asyncio.to_thread(
-                db.store_twiml_handshake,
+            ok_inb, admit_status, issued_exp = await asyncio.to_thread(
+                db.admit_and_issue_twiml_handshake,
                 raw_sid,
                 from_phone,
                 to_phone,
@@ -409,7 +540,17 @@ def create_app(
                 stir_verstat,
                 hash_token(ws_token),
                 exp_ts,
+                now_ts,
+                service_phone=cfg.twilio_phone_number, account_sid=cfg.twilio_account_sid,
+                cooldown_sec=0,
             )
+            if not ok_inb:
+                return Response(
+                    content='<?xml version="1.0" encoding="UTF-8"?>\n<Response>\n  <Reject reason="busy" />\n</Response>\n',
+                    media_type="text/xml",
+                )
+            if admit_status == "reused" and issued_exp != exp_ts:
+                ws_token = mint_ws_setup_token(cfg.twilio_auth_token, raw_sid, issued_exp)
             ws_param_xml = f'\n      <Parameter name="wsToken" value={quoteattr(ws_token)} />'
 
         primary_lang = cfg.language_profiles[0]
@@ -435,6 +576,7 @@ def create_app(
             '      includeInPrompt="turn-state"\n'
             '      partialPrompts="true"\n'
             '      dtmfDetection="true"\n'
+            '      reportInputDuringAgentSpeech="any"\n'
             '      interruptible="any"\n'
             '      interruptSensitivity="high"\n'
             '      echoPromptFiltering="true"\n'
@@ -533,6 +675,14 @@ def create_app(
             and validate_e164(cfg.supervisor_phone_number)
             and reason_code in {"supervisor-escalation", "dtmf-supervisor-handoff"}
         ):
+            xfer_auth = await asyncio.to_thread(
+                db.consume_transfer_authorization, call_sid, reason_code,
+                incident_id if "incidentId" in handoff else "", cfg.supervisor_phone_number,
+            )
+        else:
+            xfer_auth = None
+
+        if xfer_auth:
             xml = (
                 '<?xml version="1.0" encoding="UTF-8"?>\n'
                 "<Response>\n"
@@ -555,8 +705,10 @@ def create_app(
     async def _invalidate_board_cache(app_obj: FastAPI) -> None:
         cache = app_obj.state.board_cache
         async with cache["lock"]:
-            cache["ts"] = 0.0
-            cache["payload"] = None
+            cache["epoch"] += 1
+            for tier_key in ("public", "operator"):
+                cache[tier_key]["ts"] = 0.0
+                cache[tier_key]["payload"] = None
 
     async def _run_relay_socket(websocket: WebSocket, *, is_simulator: bool) -> None:
         await websocket.accept()
@@ -591,8 +743,13 @@ def create_app(
         frame_limiter = SlidingWindowRateLimiter(max_requests=30, window_seconds=2)
         idle_timeout = 180.0 if is_simulator else 300.0
         session_deadline = time.monotonic() + (600.0 if is_simulator else 900.0)
+        pre_setup_deadline = time.monotonic() + 10.0
+        terminal = asyncio.create_task(session.terminal.wait())
+        receive = None
         try:
             while True:
+                if session.ended:
+                    break
                 remaining = session_deadline - time.monotonic()
                 if remaining <= 0:
                     try:
@@ -601,12 +758,33 @@ def create_app(
                     except Exception:
                         pass
                     break
+                if not session.setup_done:
+                    setup_rem = pre_setup_deadline - time.monotonic()
+                    if setup_rem <= 0:
+                        try:
+                            await websocket.send_json({"type": "end", "handoffData": '{"reasonCode":"setup-timeout"}'})
+                            await websocket.close(code=1008)
+                        except Exception:
+                            pass
+                        break
+                    wait_cap = min(setup_rem, remaining)
+                else:
+                    wait_cap = min(idle_timeout, remaining)
                 try:
-                    ws_ev = await asyncio.wait_for(websocket.receive(), timeout=min(idle_timeout, remaining))
+                    receive = asyncio.create_task(websocket.receive())
+                    done, _ = await asyncio.wait({receive, terminal}, timeout=wait_cap,
+                                                 return_when=asyncio.FIRST_COMPLETED)
+                    if terminal in done or session.ended:
+                        break
+                    if receive not in done:
+                        raise asyncio.TimeoutError
+                    ws_ev = receive.result()
                 except asyncio.TimeoutError:
+                    reason = "setup-timeout" if not session.setup_done else "idle-timeout"
+                    code = 1008 if not session.setup_done else 1000
                     try:
-                        await websocket.send_json({"type": "end", "handoffData": '{"reasonCode":"idle-timeout"}'})
-                        await websocket.close(code=1000)
+                        await websocket.send_json({"type": "end", "handoffData": json.dumps({"reasonCode": reason})})
+                        await websocket.close(code=code)
                     except Exception:
                         pass
                     break
@@ -627,27 +805,56 @@ def create_app(
                 try:
                     raw_msg = json.loads(raw_text)
                 except (json.JSONDecodeError, ValueError, RecursionError):
-                    continue
+                    raw_msg = None
+                if not session.setup_done and (not isinstance(raw_msg, dict) or raw_msg.get("type") != "setup"):
+                    await websocket.close(code=1008)
+                    break
                 if isinstance(raw_msg, dict):
                     await session.handle_message(raw_msg)
+                    if not session.setup_done:
+                        await websocket.close(code=1008)
+                        break
+            if session.terminal.is_set():
+                await websocket.close(code=1000)
         except (WebSocketDisconnect, RuntimeError):
             pass
         except Exception as exc:
             logger.warning("Relay WS terminated abnormally (%s): %s", type(exc).__name__, exc)
             await _safe_close_ws(websocket)
         finally:
-            await session.close()
+            tasks = [terminal] if receive is None else [terminal, receive]
+            for task in tasks:
+                task.cancel()
+            # ASGI disconnect cancellation must not abandon committed tool work.
+            with CancelScope(shield=True):
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await session.close()
 
     @app.websocket("/ws/call")
     async def ws_call(websocket: WebSocket) -> None:
-        if not verify_websocket_twilio_signature(websocket, cfg):
+        if not cfg.require_twilio_signature or not verify_websocket_twilio_signature(websocket, cfg):
             await websocket.close(code=1008)
             return
-        await _run_relay_socket(websocket, is_simulator=False)
+        call_lock: asyncio.Lock = websocket.app.state.call_lock
+        call_active: dict[str, int] = websocket.app.state.call_active
+        acquired = False
+        async with call_lock:
+            if call_active["total"] < 32:
+                call_active["total"] += 1
+                acquired = True
+        if not acquired:
+            await websocket.close(code=1008)
+            return
+        try:
+            await _run_relay_socket(websocket, is_simulator=False)
+        finally:
+            with CancelScope(shield=True):
+                async with call_lock:
+                    call_active["total"] = max(0, call_active["total"] - 1)
 
     @app.websocket("/ws/sim")
     async def ws_sim(websocket: WebSocket) -> None:
-        if not verify_sim_origin(websocket, cfg):
+        if cfg.require_twilio_signature or cfg.enable_outbound_calls or not verify_sim_origin(websocket, cfg):
             await websocket.close(code=1008)
             return
         client_obj = getattr(websocket, "client", None)
@@ -690,17 +897,23 @@ def create_app(
         hdrs_obj = getattr(websocket, "headers", {})
         peer_host = client_obj.host if client_obj else None
         client_ip = extract_client_ip(peer_host, hdrs_obj.get("x-forwarded-for"))
+        op_hdr = hdrs_obj.get("x-operator-token") or ""
+        op_ok = constant_time_equal(op_hdr, cfg.outbound_operator_token)
 
         def _build_snapshot() -> dict[str, Any]:
+            snap = db.get_board_snapshot(operator_authorized=op_ok, limit=30)
             return {
                 "type": "snapshot",
-                "incidents": db.list_incidents(redact_phones=True, limit=30),
-                "units": db.list_units(),
-                "calls": db.list_calls(limit=20, redact_phones=True),
-                "receipts": db.list_sms_receipts(limit=20, redact_phones=True),
+                "generation": snap["generation"],
+                "incidents": snap["incidents"],
+                "units": snap["units"],
+                "calls": snap["calls"],
+                "receipts": snap["receipts"],
             }
 
-        if not await hub.connect_with_snapshot(websocket, _build_snapshot, client_ip=client_ip):
+        if not await hub.connect_with_snapshot(
+            websocket, _build_snapshot, client_ip=client_ip, operator_authorized=op_ok
+        ):
             return
         try:
             frames = 0
@@ -719,25 +932,28 @@ def create_app(
     async def api_incidents(request: Request) -> dict[str, Any]:
         db: DispatchDB = request.app.state.db
         cache = request.app.state.board_cache
-        now = time.monotonic()
-        async with cache["lock"]:
-            if cache["payload"] is not None and (now - cache["ts"]) < 0.25:
-                return cache["payload"]
-        payload = await asyncio.to_thread(
-            lambda: {
-                "incidents": db.list_incidents(redact_phones=True, limit=30),
-                "units": db.list_units(),
-                "calls": db.list_calls(limit=20, redact_phones=True),
-                "receipts": db.list_sms_receipts(limit=20, redact_phones=True),
-            }
-        )
-        async with cache["lock"]:
-            cache["ts"] = time.monotonic()
-            cache["payload"] = payload
-        return payload
+        provided_op = request.headers.get("X-Operator-Token") or ""
+        op_ok = constant_time_equal(provided_op, cfg.outbound_operator_token)
+        tier_key = "operator" if op_ok else "public"
+        tier = cache[tier_key]
+        # A cancelled reader releases the lock without cancelling other readers.
+        # Invalidation never waits on an in-progress database read.
+        async with tier["fill_lock"]:
+            while True:
+                async with cache["lock"]:
+                    if tier["payload"] is not None and time.monotonic() - tier["ts"] < 0.25:
+                        return tier["payload"]
+                    epoch = cache["epoch"]
+                payload = await asyncio.to_thread(db.get_board_snapshot, operator_authorized=op_ok, limit=30)
+                async with cache["lock"]:
+                    if cache["epoch"] != epoch:
+                        continue
+                    tier["ts"] = time.monotonic()
+                    tier["payload"] = payload
+                    return payload
 
     @app.post("/api/outbound-call")
-    async def api_outbound_call(body: OutboundCallRequest, request: Request) -> JSONResponse:
+    async def api_outbound_call(request: Request) -> JSONResponse:
         if not cfg.enable_outbound_calls:
             raise HTTPException(status_code=403, detail="Outbound demonstration calling is disabled.")
         peer_host = request.client.host if request.client else None
@@ -748,6 +964,17 @@ def create_app(
             if not op_auth_limiter.allow(client_ip):
                 raise HTTPException(status_code=429, detail="Too many failed operator authentication attempts.")
             raise HTTPException(status_code=403, detail="Valid X-Operator-Token header required for outbound dialing.")
+        raw_body = await _read_bounded_bytes(request, max_bytes=_MAX_WEBHOOK_BODY_BYTES)
+        try:
+            raw_obj = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+            raise HTTPException(status_code=400, detail="Invalid JSON request body.") from None
+        if not isinstance(raw_obj, dict):
+            raise HTTPException(status_code=422, detail="JSON body must be an object.")
+        try:
+            body = OutboundCallRequest.model_validate(raw_obj)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=exc.errors()) from None
         if not body.consent:
             raise HTTPException(
                 status_code=400,
@@ -849,7 +1076,7 @@ def create_app(
         if not _VALID_TWILIO_CA_SID_RE.fullmatch(call_sid):
             raise HTTPException(status_code=502, detail="Twilio API response missing valid Call SID.")
         await asyncio.to_thread(db.finalize_outbound_slot, slot_info, call_sid)
-        if body.sms_consent:
+        if body.sms_consent and cfg.max_daily_live_sms > 0:
             await asyncio.to_thread(db.record_sms_opt_in, target, call_sid, "outbound_operator_sms_consent")
         raw_status = call_data.get("status")
         norm_status = raw_status.strip().lower() if isinstance(raw_status, str) else ""

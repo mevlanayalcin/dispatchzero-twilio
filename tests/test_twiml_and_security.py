@@ -20,7 +20,7 @@ from app.security import mask_call_sid
 
 def _make_settings(tmp_path: Path, **overrides) -> Settings:
     defaults: dict = {
-        "public_base_url": "https://dispatch-voice.94-237-97-125.sslip.io",
+        "public_base_url": "https://voice.example.test",
         "db_path": str(tmp_path / "dispatch.db"),
         "vertex_adc_primary": str(tmp_path / "missing_adc.json"),
         "vertex_adc_fallback": "",
@@ -37,6 +37,54 @@ def _make_settings(tmp_path: Path, **overrides) -> Settings:
     return Settings(**defaults)
 
 
+@pytest.mark.parametrize(("signed", "outbound"), [(True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("base", ["", "   ", "http://voice.example.test"])
+def test_twilio_requires_explicit_https_origin(tmp_path: Path, signed: bool, outbound: bool, base: str) -> None:
+    cfg = _make_settings(
+        tmp_path,
+        public_base_url=base,
+        require_twilio_signature=signed,
+        enable_outbound_calls=outbound,
+        outbound_operator_token="offline-" + "test-operator-token",
+    )
+    with pytest.raises(ValueError, match="PUBLIC_BASE_URL"):
+        with TestClient(create_app(cfg)):
+            pass
+    assert not Path(cfg.db_path).exists()
+
+
+@pytest.mark.parametrize("base", [
+    "https://", "https://voice.example.test:99999", "https://user@example.test",
+    "https://voice.example.test/path", "https://voice.example.test?query", "https://voice.example.test#fragment",
+])
+def test_reject_non_origin_callback_urls(tmp_path: Path, base: str) -> None:
+    with pytest.raises(ValueError, match="PUBLIC_BASE_URL"):
+        _make_settings(tmp_path, public_base_url=base).resolve_public_base_url()
+
+
+def test_unset_origin_is_loopback_only_in_local_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PUBLIC_BASE_URL", raising=False)
+    cfg = Settings(
+        _env_file=None, db_path=str(tmp_path / "local.db"), port=4312,
+        require_twilio_signature=False, enable_outbound_calls=False, allow_local_sim_origins=False,
+        twilio_account_sid="", twilio_auth_token="", twilio_phone_number="",
+        vertex_adc_primary="", vertex_adc_fallback="",
+    )
+    assert cfg.public_base_url == ""
+    origin = "http://127.0.0.1:4312"
+    with TestClient(create_app(cfg)) as client:
+        health = client.get("/health", headers={"Host": "untrusted.example.test"}).json()
+        assert health["public_base_url"] == origin
+        assert health["ws_url"] == "ws://127.0.0.1:4312/ws/call"
+        assert cfg.connect_action_url == f"{origin}/connect-action"
+        with client.websocket_connect("/ws/sim", headers={"Origin": origin}):
+            pass
+        for wrong in ("http://127.0.0.1:4313", "https://untrusted.example.test"):
+            with pytest.raises(WebSocketDisconnect):
+                with client.websocket_connect("/ws/sim", headers={"Origin": wrong}):
+                    pass
+
+
 def test_health_and_twiml_contract(tmp_path: Path) -> None:
     app = create_app(_make_settings(tmp_path))
     with TestClient(app) as client:
@@ -44,7 +92,7 @@ def test_health_and_twiml_contract(tmp_path: Path) -> None:
         assert h.status_code == 200
         hjson = h.json()
         assert hjson["status"] == "ok"
-        assert hjson["ws_url"] == "wss://dispatch-voice.94-237-97-125.sslip.io/ws/call"
+        assert hjson["ws_url"] == "wss://voice.example.test/ws/call"
         assert hjson["incidents_count"] >= 2
         assert hjson["units_count"] >= 6
 
@@ -56,16 +104,17 @@ def test_health_and_twiml_contract(tmp_path: Path) -> None:
         assert root.tag == "Response"
         connect = root.find("Connect")
         assert connect is not None
-        assert connect.attrib["action"] == "https://dispatch-voice.94-237-97-125.sslip.io/connect-action"
+        assert connect.attrib["action"] == "https://voice.example.test/connect-action"
 
         cr = connect.find("ConversationRelay")
         assert cr is not None
         assert "demonstration prototype" in cr.attrib["welcomeGreeting"].lower()
         assert "911" in cr.attrib["welcomeGreeting"]
-        assert cr.attrib["url"] == "wss://dispatch-voice.94-237-97-125.sslip.io/ws/call"
+        assert cr.attrib["url"] == "wss://voice.example.test/ws/call"
         assert cr.attrib["ttsProvider"] == "ElevenLabs"
         assert cr.attrib["transcriptionProvider"] == "Deepgram"
         assert cr.attrib["dtmfDetection"] == "true"
+        assert cr.attrib["reportInputDuringAgentSpeech"] == "any"
         assert cr.attrib["turnDetection"] == "true"
         assert cr.attrib["includeInPrompt"] == "turn-state"
 
@@ -85,16 +134,16 @@ def test_twilio_signature_validation_http_and_ws(tmp_path: Path) -> None:
         allow_local_sim_origins=False,
     )
     app = create_app(settings)
-    params = {"CallSid": "CA999", "From": "+15558887777"}
+    params = {"AccountSid": settings.twilio_account_sid, "CallSid": "CA" + "9" * 32, "From": "+15558887777", "To": "+15550001111", "Direction": "inbound"}
     validator = RequestValidator(token)
     valid_sig = validator.compute_signature(
-        "https://dispatch-voice.94-237-97-125.sslip.io/twiml",
+        "https://voice.example.test/twiml",
         params,
     )
     spoof_sig = validator.compute_signature("https://evil.example/twiml", params)
     local_sig = validator.compute_signature("http://testserver/twiml", params)
     ws_sig = validator.compute_signature(
-        "wss://dispatch-voice.94-237-97-125.sslip.io/ws/call",
+        "wss://voice.example.test/ws/call",
         {},
     )
 
@@ -129,16 +178,22 @@ def test_twilio_signature_validation_http_and_ws(tmp_path: Path) -> None:
         for bad_headers in (
             {},
             {"Origin": "https://attacker.example"},
-            {"Origin": "http://dispatch-voice.94-237-97-125.sslip.io"},
+            {"Origin": "http://voice.example.test"},
             {"Origin": "http://localhost:3120"},
         ):
             with pytest.raises(WebSocketDisconnect):
                 with client.websocket_connect("/ws/sim", headers=bad_headers):
                     pass
 
-        # Exact public Origin passes and rejects multibyte >8192 UTF-8 bytes & binary frames
+        assert client.get("/health").json()["simulator_available"] is False
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect("/ws/sim", headers={"Origin": "https://voice.example.test"}):
+                pytest.fail("Signed deployment allowed a public simulator connection")
+
+    # Local development simulator rejects oversize and binary frames.
+    with TestClient(create_app(_make_settings(tmp_path / "sim"), llm_override=object())) as client:
         with client.websocket_connect(
-            "/ws/sim", headers={"Origin": "https://dispatch-voice.94-237-97-125.sslip.io"}
+            "/ws/sim", headers={"Origin": "https://voice.example.test"}
         ) as ws_sim:
             ws_sim.send_json({"type": "setup", "callSid": "CA-SIM-OK", "from": "SIM-USER-1"})
             ws_sim.send_text("é" * 5000)  # 5000 chars == 10000 UTF-8 bytes > 8192
@@ -146,7 +201,7 @@ def test_twilio_signature_validation_http_and_ws(tmp_path: Path) -> None:
                 ws_sim.receive_text()
 
         with client.websocket_connect(
-            "/ws/sim", headers={"Origin": "https://dispatch-voice.94-237-97-125.sslip.io"}
+            "/ws/sim", headers={"Origin": "https://voice.example.test"}
         ) as ws_bin:
             ws_bin.send_bytes(b"\x00\x01\x02")
             with pytest.raises(WebSocketDisconnect):
@@ -158,9 +213,9 @@ def test_connect_action_allowlist_and_transfer_guards(tmp_path: Path) -> None:
     ca_linked = "CA" + "2" * 32
     ca_esc = "CA" + "3" * 32
     ca_old = "CA" + "4" * 32
-    app = create_app(_make_settings(tmp_path, supervisor_phone_number="+14158909999"))
+    app = create_app(_make_settings(tmp_path, supervisor_phone_number="+14158909999", outbound_operator_token="test-" + "hud-operator"))
     with TestClient(app) as client:
-        with client.websocket_connect("/ws/hud") as hud:
+        with client.websocket_connect("/ws/hud", headers={"X-Operator-Token": "test-" + "hud-operator"}) as hud:
             hud.receive_json()  # initial snapshot
 
             # Non-dict JSON handoff, invalid/short CallSid, or unknown call with incidentId emit ZERO broadcasts or <Dial>
@@ -174,14 +229,14 @@ def test_connect_action_allowlist_and_transfer_guards(tmp_path: Path) -> None:
                     "HandoffData": '["unexpected"]',
                 },
             )
-            assert r_list.status_code == 200 and "<Dial>" not in r_list.text and "<Hangup" in r_list.text
+            assert r_list.status_code == 200 and ET.fromstring(r_list.text).find(".//Dial") is None and "<Hangup" in r_list.text
 
             for bad_sid in ("bad sid!", "CA12345678"):
                 r_nosid = client.post(
                     "/connect-action",
                     data={"CallSid": bad_sid, "HandoffData": '{"reasonCode":"dtmf-supervisor-handoff"}'},
                 )
-                assert r_nosid.status_code == 200 and "<Dial>" not in r_nosid.text
+                assert r_nosid.status_code == 200 and ET.fromstring(r_nosid.text).find(".//Dial") is None
 
             r_unbound_inc = client.post(
                 "/connect-action",
@@ -191,14 +246,14 @@ def test_connect_action_allowlist_and_transfer_guards(tmp_path: Path) -> None:
                     "HandoffData": '{"reasonCode":"dtmf-supervisor-handoff","incidentId":"INC-1041"}',
                 },
             )
-            assert r_unbound_inc.status_code == 200 and "<Dial>" not in r_unbound_inc.text
+            assert r_unbound_inc.status_code == 200 and ET.fromstring(r_unbound_inc.text).find(".//Dial") is None
 
             # Unknown valid-format CallSid (even with NO incidentId) emits ZERO broadcasts or <Dial>
             r_unknown_no_inc = client.post(
                 "/connect-action",
                 data={"CallSid": "CA" + "8" * 32, "CallStatus": "completed", "HandoffData": '{"reasonCode":"dtmf-supervisor-handoff"}'},
             )
-            assert r_unknown_no_inc.status_code == 200 and "<Dial>" not in r_unknown_no_inc.text
+            assert r_unknown_no_inc.status_code == 200 and ET.fromstring(r_unknown_no_inc.text).find(".//Dial") is None
 
             # Normal completed call without incidentId scrubs arbitrary reasonCode/status; proves prior failed requests emitted nothing
             app.state.db.upsert_call(ca_clean, "VX-C", "+14158901111")
@@ -210,7 +265,7 @@ def test_connect_action_allowlist_and_transfer_guards(tmp_path: Path) -> None:
                     "HandoffData": '{"reasonCode":"arbitrary-reason","callerPhone":"+14158903333"}',
                 },
             )
-            assert r_normal.status_code == 200 and "<Dial>" not in r_normal.text
+            assert r_normal.status_code == 200 and ET.fromstring(r_normal.text).find(".//Dial") is None
             ev2 = hud.receive_json()
             assert ev2 == {
                 "type": "connect_action",
@@ -231,14 +286,14 @@ def test_connect_action_allowlist_and_transfer_guards(tmp_path: Path) -> None:
                     "HandoffData": '{"reasonCode":"dtmf-supervisor-handoff","incidentId":"INC-1042"}',
                 },
             )
-            assert r_mismatch.status_code == 200 and "<Dial>" not in r_mismatch.text
+            assert r_mismatch.status_code == 200 and ET.fromstring(r_mismatch.text).find(".//Dial") is None
 
             # Valid linked call without supervisor escalation reason emits recorded <Hangup /> cleanly
             r_real = client.post(
                 "/connect-action",
                 data={"CallSid": ca_linked, "CallStatus": "completed", "HandoffData": '{"incidentId":"INC-1041"}'},
             )
-            assert r_real.status_code == 200 and "<Dial>" not in r_real.text
+            assert r_real.status_code == 200 and ET.fromstring(r_real.text).find(".//Dial") is None
             ev3 = hud.receive_json()
             assert ev3["callSid"] == mask_call_sid(ca_linked) and ca_linked not in ev3["callSid"] and ev3["handoff"] == {"reasonCode": "", "incidentId": "INC-1041"}
 
@@ -255,24 +310,36 @@ def test_connect_action_allowlist_and_transfer_guards(tmp_path: Path) -> None:
                     "HandoffData": '{"reasonCode":"dtmf-supervisor-handoff","incidentId":"INC-1042"}',
                 },
             )
-            assert r_old_mismatch.status_code == 200 and "<Dial>" not in r_old_mismatch.text
+            assert r_old_mismatch.status_code == 200 and ET.fromstring(r_old_mismatch.text).find(".//Dial") is None
 
-            # Explicit supervisor escalation with matching call-to-incident binding DOES Dial supervisor
-            app.state.db.upsert_call(ca_esc, "VX-E", "+14158901111")
-            app.state.db.update_call_metrics(ca_esc, incident_id="INC-1041")
-            r_esc = client.post(
-                "/connect-action",
-                data={"CallSid": ca_esc, "HandoffData": '{"reasonCode":"dtmf-supervisor-handoff","incidentId":"INC-1041"}'},
-            )
-            assert r_esc.status_code == 200 and '<Dial timeLimit="300">+14158909999</Dial>' in r_esc.text
+            # A known ACTIVE call and valid link alone cannot authorize a transfer.
+            db = app.state.db
+            db.upsert_call(ca_esc, "VX-E", "+14158901111")
+            db.update_call_metrics(ca_esc, incident_id="INC-1041")
+            reason = "dtmf-supervisor-handoff"
+            payload = {"CallSid": ca_esc, "HandoffData": json.dumps({"reasonCode": reason, "incidentId": "INC-1041"})}
+            def callback(data):
+                response = client.post("/connect-action", data=data)
+                assert response.status_code == 200
+                return ET.fromstring(response.text).findall(".//Dial")
+
+            assert not callback(payload)
             assert hud.receive_json()["callSid"] == mask_call_sid(ca_esc)
+            assert db.grant_transfer_authorization(ca_esc, "INC-1041", reason, "+14158909999")
+            assert not callback({**payload, "CallSid": ca_linked})
+            assert not callback({**payload, "HandoffData": json.dumps({"reasonCode": reason})})
+            assert not callback({**payload, "HandoffData": json.dumps({"reasonCode": "supervisor-escalation", "incidentId": "INC-1041"})})
+            dial, = callback(payload)
+            assert dial.text == "+14158909999" and dial.attrib["timeLimit"] == "300"
+            assert not callback(payload)
+            assert not db.grant_transfer_authorization(ca_esc, "INC-1041", reason, "+14158909999", cooldown_sec=0)
 
             # Linked live call completing WITHOUT HandoffData.incidentId uses verified DB linkage cleanly
             r_linked_empty = client.post(
                 "/connect-action",
                 data={"CallSid": ca_esc, "CallStatus": "completed"},
             )
-            assert r_linked_empty.status_code == 200 and "ticket has been recorded" in r_linked_empty.text and "<Dial" not in r_linked_empty.text
+            assert r_linked_empty.status_code == 200 and "ticket has been recorded" in r_linked_empty.text and ET.fromstring(r_linked_empty.text).find(".//Dial") is None
 
             # Malformed/falsy/null incidentId or non-string/null reasonCode MUST fail closed (NOT fall back to ticket recorded)
             for bad_hd in (
@@ -290,7 +357,7 @@ def test_connect_action_allowlist_and_transfer_guards(tmp_path: Path) -> None:
                 )
                 assert r_bad.status_code == 200
                 assert "Thank you for trying the DispatchZero prototype" in r_bad.text
-                assert "ticket has been recorded" not in r_bad.text and "<Dial" not in r_bad.text
+                assert "ticket has been recorded" not in r_bad.text and ET.fromstring(r_bad.text).find(".//Dial") is None
 
 
 def test_outbound_call_auth_toll_fraud_cap_and_cooldown(tmp_path: Path) -> None:
@@ -407,6 +474,7 @@ def test_outbound_call_atomic_daily_cap_and_dest_cooldown(tmp_path: Path, caplog
         app2.state.http.post = AsyncMock(return_value=httpx.Response(201, json={"sid": "CA" + "a" * 32, "status": {"nested": "LEAK_STATUS"}}))
         ok_resp = c2.post("/api/outbound-call", json={"to": "+14158900111", "consent": True}, headers=headers)
         assert ok_resp.status_code == 201 and ok_resp.json()["status"] == "queued"
+        assert app2.state.http.post.await_args.kwargs["data"]["Url"] == "https://voice.example.test/twiml"
         assert c2.post("/api/outbound-call", json={"to": "+14158900111", "consent": True}, headers=headers).status_code == 429
 
         app2.state.http.post = AsyncMock(return_value=httpx.Response(201, content=b"not-json"))
@@ -584,22 +652,22 @@ def test_multiconnection_incident_dispatch_races_and_legacy_quarantine(tmp_path:
     migrated_db = DispatchDB(legacy_db_path)
     assert migrated_db.get_call(legacy_ca) is None
 
-    app = create_app(_make_settings(tmp_path, db_path=legacy_db_path, supervisor_phone_number="+14158909999"))
+    app = create_app(_make_settings(tmp_path, db_path=legacy_db_path, supervisor_phone_number="+14158909999", outbound_operator_token="test-" + "hud-operator"))
     live_ca = "CA" + "b" * 32
     with TestClient(app) as client:
-        with client.websocket_connect("/ws/hud") as hud:
+        with client.websocket_connect("/ws/hud", headers={"X-Operator-Token": "test-" + "hud-operator"}) as hud:
             hud.receive_json()  # initial snapshot
             r_leg = client.post(
                 "/connect-action",
                 data={"CallSid": legacy_ca, "CallStatus": "completed", "HandoffData": '{"reasonCode":"dtmf-supervisor-handoff","incidentId":"INC-1041"}'},
             )
-            assert r_leg.status_code == 200 and "Thank you for trying the DispatchZero prototype" in r_leg.text and "<Dial" not in r_leg.text
+            assert r_leg.status_code == 200 and "Thank you for trying the DispatchZero prototype" in r_leg.text and ET.fromstring(r_leg.text).find(".//Dial") is None
 
             app.state.db.upsert_call(live_ca, "VX-L1", "+15550194001", is_simulator=False)
             app.state.db.update_call_metrics(live_ca, incident_id="INC-1041")
             for bad_hd in ("{bad-json", "[1,2]"):
                 r_bad = client.post("/connect-action", data={"CallSid": live_ca, "CallStatus": "completed", "HandoffData": bad_hd})
-                assert r_bad.status_code == 200 and "Thank you for trying the DispatchZero prototype" in r_bad.text and "<Dial" not in r_bad.text
+                assert r_bad.status_code == 200 and "Thank you for trying the DispatchZero prototype" in r_bad.text and ET.fromstring(r_bad.text).find(".//Dial") is None
 
             # Verify zero HUD broadcasts from quarantined legacy row or malformed HandoffData
             probe_ca = "CA" + "c" * 32
@@ -659,20 +727,23 @@ async def test_outbound_status_enum_and_sms_sid_validation(tmp_path: Path) -> No
         ex = ToolExecutor(db=db, settings=settings, http_client=http, is_simulator=False)
         no_opt_post = AsyncMock(return_value=httpx.Response(201, json={"sid": "SM" + "a" * 32}))
         http.post = no_opt_post  # type: ignore[method-assign]
-        res_no_opt = await ex.execute("send_caller_sms_receipt", {"incident_id": inc["incident_id"]}, caller, call_sid="CA-NOOPT")
+        res_no_opt = await ex.execute("send_caller_sms_receipt", {"incident_id": inc["incident_id"]}, caller, call_sid="CA-NOOPT", caller_attested=True)
         assert res_no_opt["ok"] is False and "opt-in" in res_no_opt["error"].lower()
         assert no_opt_post.await_count == 0
         db.record_sms_opt_in(caller, "CA-OPTIN", "dtmf_2_caller_opt_in")
 
+        res_old = await ex.execute("send_caller_sms_receipt", {"incident_id": inc["incident_id"]}, caller, call_sid="CA-NEW", caller_attested=True)
+        assert not res_old["ok"] and not no_opt_post.await_count
         for idx, bad_resp in enumerate((
             httpx.Response(201, content=b"not-json"),
             httpx.Response(201, json={"sid": {"nested": "bad"}}),
             httpx.Response(201, content=b'{"sid": "\\ud800"}'),
             httpx.Response(201, json={"sid": "BAD-SID"}),
         )):
+            db.record_sms_opt_in(caller, f"CA-SMS-{idx}", "dtmf_2_caller_opt_in")
             mock_post = AsyncMock(return_value=bad_resp)
             http.post = mock_post  # type: ignore[method-assign]
-            res = await ex.execute("send_caller_sms_receipt", {"incident_id": inc["incident_id"]}, caller, call_sid=f"CA-SMS-{idx}")
+            res = await ex.execute("send_caller_sms_receipt", {"incident_id": inc["incident_id"]}, caller, call_sid=f"CA-SMS-{idx}", caller_attested=True)
             assert res["ok"] is True
             assert res["delivery_mode"] == "QUEUED_TWILIO"
             assert "twilio_sid" not in res
@@ -683,7 +754,8 @@ async def test_outbound_status_enum_and_sms_sid_validation(tmp_path: Path) -> No
         valid_sm = "SM" + "f" * 32
         ok_post = AsyncMock(return_value=httpx.Response(201, json={"sid": valid_sm}))
         http.post = ok_post  # type: ignore[method-assign]
-        res_ok = await ex.execute("send_caller_sms_receipt", {"incident_id": inc["incident_id"]}, caller, call_sid="CA-SMS-OK")
+        db.record_sms_opt_in(caller, "CA-SMS-OK", "dtmf_2_caller_opt_in")
+        res_ok = await ex.execute("send_caller_sms_receipt", {"incident_id": inc["incident_id"]}, caller, call_sid="CA-SMS-OK", caller_attested=True)
         assert res_ok["ok"] is True and res_ok["delivery_mode"] == "QUEUED_TWILIO" and "twilio_sid" not in res_ok
         persisted_ok = next(r for r in db.list_sms_receipts(limit=20, redact_phones=False) if r["receipt_id"] == res_ok["receipt_id"])
         assert persisted_ok["twilio_sid"] == valid_sm
@@ -691,7 +763,7 @@ async def test_outbound_status_enum_and_sms_sid_validation(tmp_path: Path) -> No
         # Repeat (call_sid, incident_id) idempotency rejects without calling Twilio
         repeat_post = AsyncMock(return_value=httpx.Response(201, json={"sid": valid_sm}))
         http.post = repeat_post  # type: ignore[method-assign]
-        res_dup = await ex.execute("send_caller_sms_receipt", {"incident_id": inc["incident_id"]}, caller, call_sid="CA-SMS-OK")
+        res_dup = await ex.execute("send_caller_sms_receipt", {"incident_id": inc["incident_id"]}, caller, call_sid="CA-SMS-OK", caller_attested=True)
         assert res_dup["ok"] is False and repeat_post.await_count == 0
 
         # Non-US/CA, Caribbean, premium 900, and fictional 555 phones blocked from live SMS without calling Twilio
@@ -699,7 +771,7 @@ async def test_outbound_status_enum_and_sms_sid_validation(tmp_path: Path) -> No
             inc_b = db.create_or_merge_incident(blocked_phone, f"Sector {idx}", "water_main_break", "MEDIUM", "Pipe")
             blk_post = AsyncMock(return_value=httpx.Response(201, json={"sid": valid_sm}))
             http.post = blk_post  # type: ignore[method-assign]
-            res_blk = await ex.execute("send_caller_sms_receipt", {"incident_id": inc_b["incident_id"]}, blocked_phone, call_sid=f"CA-BLK-{idx}")
+            res_blk = await ex.execute("send_caller_sms_receipt", {"incident_id": inc_b["incident_id"]}, blocked_phone, call_sid=f"CA-BLK-{idx}", caller_attested=True)
             assert res_blk["ok"] is False and blk_post.await_count == 0
 
     # Atomic live SMS destination cooldown, daily cap & 400-release check
@@ -712,40 +784,40 @@ async def test_outbound_status_enum_and_sms_sid_validation(tmp_path: Path) -> No
         sms_dest_cooldown_sec=120,
     )
     cap_db = DispatchDB(cap_settings.db_path)
-    for opt_num in ("+14158900114", "+14158900115", "+14158900101"):
-        cap_db.record_sms_opt_in(opt_num, "CA-OPT", "test_opt_in")
+    for idx, opt_num in enumerate(["+14158900114"] * 3 + ["+14158900115", "+14158900101"]):
+        cap_db.record_sms_opt_in(opt_num, f"CA-CAP-{idx}", "dtmf_2_caller_opt_in")
     async with httpx.AsyncClient() as http_cap:
         ex_cap = ToolExecutor(db=cap_db, settings=cap_settings, http_client=http_cap, is_simulator=False)
         # Caller B without opt-in is still rejected even while Caller A is opted in
         inc_b_noopt = cap_db.create_or_merge_incident("+14158900201", "Oakridge Elm St", "gas_leak", "HIGH", "Smell")
         noopt_b_post = AsyncMock(return_value=httpx.Response(201, json={"sid": "SM" + "9" * 32}))
         http_cap.post = noopt_b_post  # type: ignore[method-assign]
-        res_b_noopt = await ex_cap.execute("send_caller_sms_receipt", {"incident_id": inc_b_noopt["incident_id"]}, "+14158900201", call_sid="CA-NOOPT-B")
+        res_b_noopt = await ex_cap.execute("send_caller_sms_receipt", {"incident_id": inc_b_noopt["incident_id"]}, "+14158900201", call_sid="CA-NOOPT-B", caller_attested=True)
         assert res_b_noopt["ok"] is False and noopt_b_post.await_count == 0
         inc_c1 = cap_db.create_or_merge_incident("+14158900114", "Midtown 5th St", "gas_leak", "HIGH", "Smell")
         http_cap.post = AsyncMock(return_value=httpx.Response(400, json={"code": 21211}))  # type: ignore[method-assign]
-        r_400 = await ex_cap.execute("send_caller_sms_receipt", {"incident_id": inc_c1["incident_id"]}, "+14158900114", call_sid="CA-CAP-0")
+        r_400 = await ex_cap.execute("send_caller_sms_receipt", {"incident_id": inc_c1["incident_id"]}, "+14158900114", call_sid="CA-CAP-0", caller_attested=True)
         assert r_400["ok"] is False and r_400["delivery_mode"] == "FAILED_HTTP_400"
 
         http_cap.post = AsyncMock(return_value=httpx.Response(201, json={"sid": "SM" + "1" * 32}))  # type: ignore[method-assign]
-        r_c1 = await ex_cap.execute("send_caller_sms_receipt", {"incident_id": inc_c1["incident_id"]}, "+14158900114", call_sid="CA-CAP-1")
+        r_c1 = await ex_cap.execute("send_caller_sms_receipt", {"incident_id": inc_c1["incident_id"]}, "+14158900114", call_sid="CA-CAP-1", caller_attested=True)
         assert r_c1["ok"] is True
 
         # Same destination within cooldown from a DIFFERENT call blocked without HTTP POST
         cd_post = AsyncMock(return_value=httpx.Response(201, json={"sid": "SM" + "2" * 32}))
         http_cap.post = cd_post  # type: ignore[method-assign]
-        r_cd = await ex_cap.execute("send_caller_sms_receipt", {"incident_id": inc_c1["incident_id"]}, "+14158900114", call_sid="CA-CAP-2")
+        r_cd = await ex_cap.execute("send_caller_sms_receipt", {"incident_id": inc_c1["incident_id"]}, "+14158900114", call_sid="CA-CAP-2", caller_attested=True)
         assert r_cd["ok"] is False and cd_post.await_count == 0
 
         inc_c2 = cap_db.create_or_merge_incident("+14158900115", "Riverside Bridge", "downed_power_line", "HIGH", "Line")
         http_cap.post = AsyncMock(return_value=httpx.Response(201, json={"sid": "SM" + "3" * 32}))  # type: ignore[method-assign]
-        assert (await ex_cap.execute("send_caller_sms_receipt", {"incident_id": inc_c2["incident_id"]}, "+14158900115", call_sid="CA-CAP-3"))["ok"] is True
+        assert (await ex_cap.execute("send_caller_sms_receipt", {"incident_id": inc_c2["incident_id"]}, "+14158900115", call_sid="CA-CAP-3", caller_attested=True))["ok"] is True
 
         # Daily cap (2) now blocks a fresh destination without calling Twilio
         inc_c3 = cap_db.create_or_merge_incident("+14158900101", "Northgate Pine Ave", "transformer_fire", "CRITICAL", "Fire")
         cap_post = AsyncMock(return_value=httpx.Response(201, json={"sid": "SM" + "4" * 32}))
         http_cap.post = cap_post  # type: ignore[method-assign]
-        r_cap = await ex_cap.execute("send_caller_sms_receipt", {"incident_id": inc_c3["incident_id"]}, "+14158900101", call_sid="CA-CAP-4")
+        r_cap = await ex_cap.execute("send_caller_sms_receipt", {"incident_id": inc_c3["incident_id"]}, "+14158900101", call_sid="CA-CAP-4", caller_attested=True)
         assert r_cap["ok"] is False and cap_post.await_count == 0
 
 
@@ -1137,10 +1209,12 @@ async def test_gate12_anonymous_isolation_toctou_hazard_and_rate_limiter(tmp_pat
     finally:
         await exec_live.http_client.aclose()
 
-    # 3. SlidingWindowRateLimiter max_keys bounded eviction (minimum floor 16)
+    # 3. SlidingWindowRateLimiter max_keys preserves live buckets at saturation (minimum floor 16)
     lim = SlidingWindowRateLimiter(max_requests=2, window_seconds=60, max_keys=16)
+    assert lim.allow("10.0.0.0")
     for idx in range(25):
-        assert lim.allow(f"10.0.0.{idx}") is True
+        assert lim.allow(f"10.0.0.{idx}") is (idx < 16)
+    assert not lim.allow("10.0.0.0")
     assert len(lim._hits) <= 16
 
     # 4. HUD per-IP cap (4) & max_queue_size - 1 history replay
@@ -1207,7 +1281,7 @@ async def test_gate12_wstoken_replay_stirverstat_sms_opt_in_and_cancel(tmp_path:
 
     cfg = _make_settings(
         tmp_path,
-        twilio_account_sid="AC" + "1" * 32,
+        twilio_account_sid="AC" + "1" * 32, max_daily_live_sms=10,
         twilio_auth_token=auth_token,
         twilio_phone_number="+14158900000",
         require_twilio_signature=True,
@@ -1221,14 +1295,14 @@ async def test_gate12_wstoken_replay_stirverstat_sms_opt_in_and_cancel(tmp_path:
         assert client.post("/twiml", content=big_body, headers={"Content-Type": "application/x-www-form-urlencoded"}).status_code == 413
 
         ca_fail = "CA" + "1" * 32
-        p_fail = {"CallSid": ca_fail, "From": "+14158901234", "To": "+14158900000", "StirVerstat": "TN-Validation-Failed-C"}
-        sig_fail = validator.compute_signature("https://dispatch-voice.94-237-97-125.sslip.io/twiml", p_fail)
+        p_fail = {"AccountSid":cfg.twilio_account_sid, "CallSid": ca_fail, "Direction": "inbound", "From": "+14158901234", "To": "+14158900000", "StirVerstat": "TN-Validation-Failed-C"}
+        sig_fail = validator.compute_signature("https://voice.example.test/twiml", p_fail)
         r_fail = client.post("/twiml", data=p_fail, headers={"X-Twilio-Signature": sig_fail})
         assert r_fail.status_code == 200
         root_fail = ET.fromstring(r_fail.text)
         ws_tok_fail = next(p.attrib["value"] for p in root_fail.findall(".//Parameter") if p.attrib.get("name") == "wsToken")
 
-        ws_url_sig = validator.compute_signature("https://dispatch-voice.94-237-97-125.sslip.io/ws/call", {})
+        ws_url_sig = validator.compute_signature("https://voice.example.test/ws/call", {})
         with client.websocket_connect("/ws/call", headers={"X-Twilio-Signature": ws_url_sig}) as ws:
             ws.send_json(
                 {
@@ -1236,12 +1310,13 @@ async def test_gate12_wstoken_replay_stirverstat_sms_opt_in_and_cancel(tmp_path:
                     "sessionId": "VX-STIR-0",
                     "callSid": ca_fail,
                     "from": "+14158901234",
+                    "accountSid": cfg.twilio_account_sid, "direction": "inbound", "to": cfg.twilio_phone_number,
                     "customParameters": {"wsToken": ws_tok_fail},
                 }
             )
             ws.send_json({"type": "dtmf", "digit": "2"})
             deny_frame = ws.receive_json()
-            assert "verified us or canada voice caller id" in deny_frame["token"].lower()
+            assert "verified us or canadian number" in deny_frame["token"].lower()
             assert app.state.db.has_sms_opt_in("+14158901234") is False
 
         # Replaying the exact same single-use wsToken fails closed
@@ -1252,6 +1327,7 @@ async def test_gate12_wstoken_replay_stirverstat_sms_opt_in_and_cancel(tmp_path:
                     "sessionId": "VX-REPLAY",
                     "callSid": ca_fail,
                     "from": "+14158901234",
+                    "accountSid": cfg.twilio_account_sid, "direction": "inbound", "to": cfg.twilio_phone_number,
                     "customParameters": {"wsToken": ws_tok_fail},
                 }
             )
@@ -1260,8 +1336,8 @@ async def test_gate12_wstoken_replay_stirverstat_sms_opt_in_and_cancel(tmp_path:
 
         # Attested TN-Validation-Passed-A allows DTMF-2 opt-in (distinct From avoids inbound cooldown)
         ca_ok = "CA" + "2" * 32
-        p_ok = {"CallSid": ca_ok, "From": "+14158902222", "To": "+14158900000", "StirVerstat": "TN-Validation-Passed-A"}
-        sig_ok = validator.compute_signature("https://dispatch-voice.94-237-97-125.sslip.io/twiml", p_ok)
+        p_ok = {"AccountSid":cfg.twilio_account_sid, "CallSid": ca_ok, "Direction": "inbound", "From": "+14158902222", "To": "+14158900000", "StirVerstat": "TN-Validation-Passed-A"}
+        sig_ok = validator.compute_signature("https://voice.example.test/twiml", p_ok)
         r_ok = client.post("/twiml", data=p_ok, headers={"X-Twilio-Signature": sig_ok})
         root_ok = ET.fromstring(r_ok.text)
         ws_tok_ok = next(p.attrib["value"] for p in root_ok.findall(".//Parameter") if p.attrib.get("name") == "wsToken")
@@ -1272,6 +1348,7 @@ async def test_gate12_wstoken_replay_stirverstat_sms_opt_in_and_cancel(tmp_path:
                     "sessionId": "VX-STIR-1",
                     "callSid": ca_ok,
                     "from": "+14158902222",
+                    "accountSid": cfg.twilio_account_sid, "direction": "inbound", "to": cfg.twilio_phone_number,
                     "customParameters": {"wsToken": ws_tok_ok},
                 }
             )
@@ -1280,26 +1357,29 @@ async def test_gate12_wstoken_replay_stirverstat_sms_opt_in_and_cancel(tmp_path:
             assert "opt-in recorded" in ack["token"].lower()
             assert app.state.db.has_sms_opt_in("+14158902222") is True
 
-    # 2. Mid-SMS task cancellation persists FAILED_CANCELLED and barge-in preserves pending_handoff_reason
+    # 2. Mid-SMS task cancellation persists UNKNOWN_CANCELLED and barge-in preserves pending_handoff_reason
     db2 = DispatchDB(str(tmp_path / "cancel_sms.db"))
     inc = db2.create_or_merge_incident("+14158901234", "Bayview Sub", "electrical", "HIGH", "Pole fire", False)
     db2.record_sms_opt_in("+14158901234", "CA" + "3" * 32, "dtmf_2_caller_opt_in")
 
+    post_entered = asyncio.Event()
+
     async def _slow_sms_post(*_a, **_kw):
-        await asyncio.sleep(5.0)
+        post_entered.set()
+        await asyncio.Event().wait()
         return httpx.Response(201, json={"sid": "SM" + "9" * 32})
 
     mock_http = httpx.AsyncClient()
     mock_http.post = AsyncMock(side_effect=_slow_sms_post)  # type: ignore[method-assign]
     exec_sms = ToolExecutor(db=db2, settings=cfg, http_client=mock_http, is_simulator=False)
-    sms_task = asyncio.create_task(exec_sms._send_sms(inc["incident_id"], "+14158901234", "CA" + "3" * 32))
-    await asyncio.sleep(0.05)
+    sms_task = asyncio.create_task(exec_sms._send_sms(inc["incident_id"], "+14158901234", "CA" + "3" * 32, caller_attested=True))
+    await asyncio.wait_for(post_entered.wait(), timeout=2)
     sms_task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await sms_task
     await mock_http.aclose()
     receipts = db2.list_sms_receipts(limit=5)
-    assert any(r["delivery_mode"] == "FAILED_CANCELLED" for r in receipts)
+    assert any(r["delivery_mode"] == "UNKNOWN_CANCELLED" for r in receipts)
 
     class _StubWS:
         async def send_json(self, _payload: dict) -> None:
@@ -1319,8 +1399,68 @@ async def test_gate12_wstoken_replay_stirverstat_sms_opt_in_and_cancel(tmp_path:
         broadcast_hud=lambda _p: asyncio.sleep(0),
         is_simulator=True,
     )
-    sess.call_sid = "SIM-HANDOFF-TEST"
-    db2.upsert_call(sess.call_sid, "VX-H", "+14158901234", is_simulator=True)
+    await sess.handle_message({"type": "setup", "sessionId": "VX-H"})
+    assert sess.setup_done
     sess.pending_handoff_reason = "Requested shift supervisor"
     await sess.handle_message({"type": "interrupt", "utteranceUntilInterrupt": "Check", "durationUntilInterruptMs": 100})
     assert sess.pending_handoff_reason == "Requested shift supervisor"
+    assert db2.get_call(sess.call_sid, include_simulator=True)["barge_in_count"] == 1
+    await sess.close()
+
+
+@pytest.mark.parametrize("number", ["", " ", "123", "+14155550101 ", "not-a-phone"])
+def test_signed_startup_requires_an_exact_project_line(tmp_path, number):
+    cfg = _make_settings(tmp_path, require_twilio_signature=True, twilio_phone_number=number,
+                         twilio_auth_token="test-auth-token")
+    with pytest.raises(ValueError, match="TWILIO_PHONE_NUMBER"), TestClient(create_app(cfg, llm_override=object())):
+        pass
+
+
+def test_signed_startup_needs_signing_secret(tmp_path):
+    cfg = _make_settings(tmp_path, require_twilio_signature=True, twilio_phone_number="+14155550102",
+                         twilio_auth_token="")
+    with pytest.raises(ValueError, match="TWILIO_AUTH_TOKEN"), TestClient(create_app(cfg, llm_override=object())):
+        pass
+
+
+@pytest.mark.parametrize("account", ["", " ", "AC123", "AC"+"g"*32, "ZZ"+"1"*32])
+def test_signed_startup_requires_project_account(tmp_path, account):
+    cfg = _make_settings(tmp_path, require_twilio_signature=True, twilio_phone_number="+14155550102",
+                         twilio_account_sid=account, twilio_auth_token="test-auth-token")
+    with pytest.raises(ValueError, match="TWILIO_ACCOUNT_SID"), TestClient(create_app(cfg, llm_override=object())):
+        pass
+
+
+def test_signed_account_check_precedes_admission_and_persists_on_grant(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    account, other, line = "AC"+"1"*32, "AC"+"2"*32, "+14155550102"
+    cfg = _make_settings(tmp_path, require_twilio_signature=True, twilio_phone_number=line,
+                         twilio_account_sid=account, twilio_auth_token="test-auth-token")
+    origin = cfg.public_base_url
+    signer = RequestValidator(cfg.twilio_auth_token)
+    sid = "CA"+"3"*32
+    params = {"CallSid":sid, "To":line, "From":"+14155550101", "Direction":"inbound"}
+    def issue(extra):
+        data = {**params, **extra}
+        sig = signer.compute_signature(origin+"/twiml", data)
+        return client.post("/twiml", data=data, headers={"X-Twilio-Signature":sig})
+
+    with TestClient(create_app(cfg, llm_override=object())) as client, closing(sqlite3.connect(cfg.db_path)) as conn:
+        for invalid in ({}, {"AccountSid":other}, {"AccountSid":""}, {"AccountSid":account,"From":""}):
+            assert "<Reject" in issue(invalid).text
+        for table in ("admitted_call_digests", "inbound_calls", "twiml_handshakes"):
+            assert not conn.execute(f"SELECT 1 FROM {table}").fetchone()
+        result = issue({"AccountSid":account})
+        assert "<ConversationRelay" in result.text
+        assert conn.execute("SELECT account_sid FROM twiml_handshakes").fetchone() == (account,)
+        from xml.etree import ElementTree
+        grant = ElementTree.fromstring(result.text).find(".//Parameter[@name='wsToken']").attrib["value"]
+        # A grant from another account must fail even with a matching setup header.
+        with conn:
+            conn.execute("UPDATE twiml_handshakes SET account_sid=?", (other,))
+        signature = signer.compute_signature(origin+"/ws/call", {})
+        with client.websocket_connect("/ws/call", headers={"X-Twilio-Signature":signature}) as ws:
+            ws.send_json({"type":"setup", "accountSid":account, "callSid":sid, "direction":"inbound",
+                          "from":params["From"], "to":line, "customParameters":{"wsToken":grant}})
+            assert ws.receive_json()["token"] == "Call route not authorized."

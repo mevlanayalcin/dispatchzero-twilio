@@ -287,7 +287,7 @@
       <div class="pulse-dot" id="hudDot"></div>
       <div>
         <h1>DispatchZero // Twilio ConversationRelay</h1>
-        <span>Emergency Utility Triage, Cluster Deduplication &amp; Live Crew Dispatch</span>
+        <span>Emergency Utility Triage, Cluster Deduplication &amp; Simulated Crew Dispatch</span>
       </div>
     </div>
     <div class="telemetry-strip">
@@ -295,7 +295,7 @@
       <span class="pill cyan" id="langBadge">LANG: en-US</span>
       <span class="pill" id="ttftBadge">TTFT: -- ms</span>
       <span class="pill warn" id="bargeBadge">BARGE-INS: 0</span>
-      <button class="primary" id="openOutboundBtn">Outbound PSTN Call</button>
+      <button class="primary" id="openOutboundBtn" hidden style="display:none">Operator call</button>
     </div>
   </header>
 
@@ -330,9 +330,9 @@
     <section class="col">
       <div class="card">
         <div class="card-hd">
-          <span>Live ConversationRelay Stream (/ws/hud)</span>
+          <span>Public Operations Feed (/ws/hud)</span>
           <div class="row">
-            <button id="toggleWireBtn" style="padding:2px 7px;">Show Wire JSON</button>
+            <button id="toggleWireBtn" style="display:none;padding:2px 7px;">Show Wire JSON</button>
             <button id="clearFeedBtn" style="padding:2px 7px;">Clear</button>
           </div>
         </div>
@@ -342,7 +342,12 @@
         </div>
       </div>
 
-      <div class="card">
+      <div class="card" id="phoneGuide">
+        <div class="card-hd">Phone simulation</div>
+        <div class="card-bd">Use the project number for a simulated report. Press 9 to switch languages or 1 for ticket status. No crews are sent. For a real emergency, call your local emergency number.</div>
+      </div>
+
+      <div class="card" id="simulatorPanel" style="display:none">
         <div class="card-hd">
           <span>Browser ConversationRelay Simulator (/ws/sim — Prototype Only)</span>
           <span id="simStatus" style="color:var(--muted);">DISCONNECTED</span>
@@ -367,10 +372,10 @@
             <button class="preset-btn" data-text="Emergency on Pine Avenue in Northgate! A transformer is on fire beside two parked cars.">Scenario: Northgate Arcing</button>
           </div>
           <div class="row">
-            <input type="text" id="callerInput" placeholder="Speak or type emergency report..." disabled />
+            <input type="text" id="callerInput" placeholder="Use a fictional incident and address..." disabled />
             <button class="primary" id="sendPromptBtn" disabled>Send Turn</button>
           </div>
-          <div class="live-reply" id="simReplyBox">Demonstration prototype only (no real crews dispatched; dial 911 for real emergencies). Press "Start Simulated Call" to test ConversationRelay over /ws/sim.</div>
+          <div class="live-reply" id="simReplyBox">Demonstration prototype only (no real crews dispatched; dial 911 for real emergencies). Try Oakridge Cluster, then press 1 for ticket status. Use fictional addresses only.</div>
         </div>
       </div>
     </section>
@@ -431,6 +436,7 @@
     let hudWs = null;
     let callWs = null;
     let simReplyBuffer = "";
+    let promptStarted = null;
     let bargeCount = 0;
     let activeLang = "en-US";
     const wireLines = [];
@@ -449,7 +455,8 @@
       if (val && typeof val === "object") {
         const out = {};
         for (const [k, v] of Object.entries(val)) {
-          out[k] = /token|secret|auth|password/i.test(k) ? "[REDACTED]" : redactWirePayload(v);
+          const speech = k === "token" && val.type === "text" && typeof v === "string";
+          out[k] = !speech && /token|secret|auth|password/i.test(k) ? "[REDACTED]" : redactWirePayload(v);
         }
         return out;
       }
@@ -505,7 +512,7 @@
             <span class="tag tag-${escapeHtml(i.severity)}">${escapeHtml(i.severity)}</span>
           </div>
           <div style="font-size:12px;margin-bottom:4px;">${escapeHtml(i.location)}</div>
-          <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">${escapeHtml(i.details)}</div>
+          <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">${escapeHtml(i.details || i.hazard_type || "")}</div>
           <div class="inc-top" style="margin-bottom:0;color:var(--cyan);">
             <span>Reports: ${escapeHtml(i.report_count)}x</span>
             <span>Unit: ${escapeHtml(i.assigned_unit_id || "PENDING")} (${escapeHtml(i.status)})</span>
@@ -527,7 +534,7 @@
       document.getElementById("receiptsList").innerHTML = receipts.slice(0, 6).map((r) => `
         <div class="incident-card">
           <div class="inc-top"><span>${escapeHtml(r.receipt_id)} · ${escapeHtml(r.incident_id)}</span><span class="tag tag-DISPATCHED">${escapeHtml(r.delivery_mode)}</span></div>
-          <div style="font-size:11px;color:var(--muted);">${escapeHtml(r.message)}</div>
+          <div style="font-size:11px;color:var(--muted);">${escapeHtml(r.message || ("Ticket notice · " + r.delivery_mode))}</div>
         </div>
       `).join("") || `<div style="color:var(--muted);font-size:11px;">No SMS receipts sent yet.</div>`;
 
@@ -559,13 +566,17 @@
     }
 
     let boardRefreshTimer = null;
+    let boardRevision = 0;
     async function refreshBoard() {
       if (boardRefreshTimer) return;
       boardRefreshTimer = setTimeout(async () => {
         boardRefreshTimer = null;
+        const revision = ++boardRevision;
         try {
           const res = await fetch("/api/incidents");
-          if (res.ok) renderBoard(await res.json());
+          if (!res.ok) return;
+          const board = await res.json();
+          if (revision === boardRevision) renderBoard(board);
         } catch (err) {
           console.warn("Board refresh skipped:", err);
         }
@@ -588,10 +599,11 @@
       hudWs.onmessage = (ev) => {
         const msg = JSON.parse(ev.data);
         if (msg.type === "snapshot") {
+          ++boardRevision;
           renderBoard(msg);
           return;
         }
-        if (msg.language) {
+        if (msg.language && (!callWs || callWs.readyState !== WebSocket.OPEN)) {
           activeLang = msg.language;
           document.getElementById("langBadge").textContent = `LANG: ${activeLang}`;
         }
@@ -605,6 +617,10 @@
           addFeed("tool", `TOOL: ${msg.tool}`, JSON.stringify(msg.result));
           refreshBoard();
         } else if (msg.type === "board_updated") {
+          if (msg.tool === "admin_reset_board" && callWs && callWs.readyState === WebSocket.OPEN) {
+            callWs.close();
+            simReplyBox.textContent = "Board reset. Start a new simulated call.";
+          }
           refreshBoard();
         } else if (msg.type === "agent_token") {
           if (msg.ttftMs) document.getElementById("ttftBadge").textContent = `TTFT: ${msg.ttftMs} ms`;
@@ -614,9 +630,9 @@
         } else if (msg.type === "barge_in") {
           bargeCount += 1;
           document.getElementById("bargeBadge").textContent = `BARGE-INS: ${bargeCount}`;
-          addFeed("barge", "BARGE-IN INTERRUPT", `Heard before interrupt: "${msg.utteranceUntilInterrupt}"`, `${msg.durationUntilInterruptMs}ms`);
+          addFeed("barge", "BARGE-IN INTERRUPT", "Caller interrupted the response.", `${msg.durationUntilInterruptMs}ms`);
         } else if (msg.type === "config_updated") {
-          addFeed("tool", "CONVERSATIONRELAY CONFIG", `Switched to ${msg.language} (voice ${msg.voice})`);
+          addFeed("tool", "CONVERSATIONRELAY CONFIG", `Switched to ${msg.language}`);
         }
       };
     }
@@ -647,15 +663,19 @@
           sessionId: "VX-" + sid,
           callSid: sid,
           from: "+15550194420",
-          to: "+17372212163",
+          to: "+14155550100",
           callType: "WEB_SIMULATOR",
           direction: "inbound",
           customParameters: { app: "dispatchzero" },
         });
-        simReplyBox.textContent = "DispatchZero emergency utilities center. Tell me your location and the hazard, or press 9 to switch languages.";
+        simReplyBox.textContent = "DispatchZero demonstration prototype. No real crews are dispatched; for life safety emergencies dial 911. Tell me your location and the hazard, or press nine at any time to switch languages.";
         if (typeof onReady === "function") onReady();
       };
-      callWs.onclose = () => {
+      callWs.onclose = (ev) => {
+        if (ev.target !== callWs) return;
+        simReplyBuffer = "";
+        promptStarted = null;
+        if ("speechSynthesis" in window) window.speechSynthesis.cancel();
         document.getElementById("simStatus").textContent = "DISCONNECTED";
         document.getElementById("simStatus").style.color = "var(--muted)";
         document.getElementById("simConnectBtn").textContent = "Start Simulated Call";
@@ -664,15 +684,21 @@
         document.getElementById("bargeBtn").disabled = true;
       };
       callWs.onmessage = (ev) => {
+        if (ev.target !== callWs) return;
         const m = JSON.parse(ev.data);
-        if (m.type !== "text" || m.last || !simReplyBuffer) {
-          logWire("RX <-", m);
-        }
+        logWire("RX <-", m);
         if (m.type === "text") {
-          if (!m.last) {
+          if (typeof m.token === "string" && m.token.length) {
+            if (promptStarted !== null) {
+              const elapsed = Math.round(performance.now() - promptStarted);
+              document.getElementById("ttftBadge").textContent = "TTFT: " + elapsed + " ms";
+              promptStarted = null;
+            }
             simReplyBuffer += m.token;
             simReplyBox.textContent = simReplyBuffer;
-          } else {
+          }
+          if (m.last) {
+            if (simReplyBuffer) addFeed("agent", "DISPATCHZERO VOICE", simReplyBuffer);
             speakIfEnabled(simReplyBuffer);
             simReplyBuffer = "";
           }
@@ -684,6 +710,9 @@
           simReplyBox.textContent = `[ConversationRelay Config Updated -> ${m.language.code} / ${m.language.voice}]`;
         } else if (m.type === "end") {
           simReplyBox.textContent = `[Call Ended -> Handoff: ${m.handoffData}]`;
+          if (callWs && callWs.readyState === WebSocket.OPEN) {
+            callWs.close();
+          }
         }
       };
     }
@@ -715,6 +744,8 @@
     function sendCallerPrompt(txt) {
       if (!callWs || callWs.readyState !== WebSocket.OPEN || !txt.trim()) return;
       simReplyBuffer = "";
+      addFeed("caller", "SIMULATED CALLER", txt.trim());
+      promptStarted = performance.now();
       simReplyBox.textContent = "...";
       if ("speechSynthesis" in window) window.speechSynthesis.cancel();
       sendWsFrame({
@@ -740,6 +771,7 @@
     document.querySelectorAll("[data-dtmf]").forEach((btn) => {
       btn.onclick = () => ensureCallConnected(() => {
         simReplyBuffer = "";
+        promptStarted = null;
         sendWsFrame({ type: "dtmf", digit: btn.dataset.dtmf });
       });
     });
@@ -778,7 +810,21 @@
     };
 
     const dlg = document.getElementById("outboundDialog");
-    document.getElementById("openOutboundBtn").onclick = () => dlg.showModal();
+    const outboundBtn = document.getElementById("openOutboundBtn");
+    outboundBtn.onclick = () => dlg.showModal();
+    fetch("/health", { cache: "no-store" })
+      .then(response => response.ok ? response.json() : null)
+      .then(status => {
+        if (status?.simulator_available === true) {
+          document.getElementById("simulatorPanel").style.removeProperty("display");
+          document.getElementById("phoneGuide").style.display = "none";
+          for (const id of ["toggleWireBtn"]) document.getElementById(id).style.removeProperty("display");
+        }
+        if (status?.outbound_available === true) {
+          outboundBtn.hidden = false;
+          outboundBtn.style.removeProperty("display");
+        }
+      }).catch(() => {});
     document.getElementById("closeOutboundBtn").onclick = () => dlg.close();
     document.getElementById("submitOutboundBtn").onclick = async () => {
       const to = document.getElementById("outboundPhone").value.trim();

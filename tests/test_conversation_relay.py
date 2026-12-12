@@ -9,8 +9,11 @@ from typing import Any
 
 import httpx
 import pytest
+from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 
+from signed_fixture import grant, socket_headers
+from app.security import mask_call_sid
 from app.config import Settings
 from app.llm import StreamEvent, sanitize_stream_chunk
 from app.main import create_app
@@ -50,7 +53,8 @@ class FakeDispatchLLM:
                     "injuries_reported": False,
                 },
             )
-            unit = await tool_runner(
+            # A secondary reporter can read the cluster assignment but cannot dispatch.
+            unit = {"unit_id": inc["assigned_unit_id"]} if inc.get("assigned_unit_id") else await tool_runner(
                 "dispatch_nearest_unit",
                 {"incident_id": inc["incident_id"], "unit_type": "electrical"},
             )
@@ -91,25 +95,26 @@ def _recv_until_last(ws) -> list[dict[str, Any]]:
 
 def test_cluster_merge_dispatch_and_dtmf_language_switch(tmp_path: Path) -> None:
     cfg = Settings(
-        db_path=str(tmp_path / "dispatch.db"),
-        require_twilio_signature=False,
-        twilio_account_sid="",
-        twilio_auth_token="",
-        twilio_phone_number="",
+        max_daily_live_sms=5, db_path=str(tmp_path / "dispatch.db"), public_base_url="https://voice.example.test",
+        require_twilio_signature=True,
+        twilio_account_sid="AC"+"0"*32,
+        twilio_auth_token="test-auth-token",
+        twilio_phone_number="+14155550102",
         supervisor_phone_number="+15550109999",
     )
     fake = FakeDispatchLLM(slow_mode=False)
     app = create_app(cfg, llm_override=fake)
 
     with TestClient(app) as client:
-        with client.websocket_connect("/ws/call") as ws:
+        with client.websocket_connect("/ws/call", headers=socket_headers(cfg)) as ws:
             ws.send_json(
                 {
                     "type": "setup",
                     "sessionId": "VX-TEST-1",
-                    "callSid": "CA-TEST-1",
+                    "callSid": "CA" + "1" * 32,
+                    "customParameters": grant(cfg, app.state.db, "CA" + "1" * 32, "+15550194420"),
                     "from": "+15550194420",
-                    "to": "+15550100911",
+                    "accountSid":cfg.twilio_account_sid, "to": cfg.twilio_phone_number,
                     "callType": "PSTN",
                     "direction": "inbound",
                 }
@@ -150,7 +155,17 @@ def test_cluster_merge_dispatch_and_dtmf_language_switch(tmp_path: Path) -> None
             assert cfg_msg["language"]["ttsProvider"] == "ElevenLabs"
             assert cfg_msg["session"]["ttsLanguage"] == "es-US"
             es_frames = _recv_until_last(ws)
-            assert "espanol" in "".join(f["token"] for f in es_frames)
+            assert "español" in "".join(f["token"] for f in es_frames)
+            for code, phrase in (("es-US", "Unidad asignada"), ("tr-TR", "Atanan ekip"), ("en-US", "Assigned unit")):
+                if code != "es-US":
+                    ws.send_json({"type": "dtmf", "digit": "9"})
+                    assert ws.receive_json()["language"]["code"] == code
+                    greeting = "".join(f["token"] for f in _recv_until_last(ws))
+                    if code == "tr-TR":
+                        assert "Türkçeye" in greeting
+                ws.send_json({"type": "dtmf", "digit": "1"})
+                recap = "".join(f["token"] for f in _recv_until_last(ws))
+                assert phrase in recap and "INC-1041" in recap and "ELEC-11" in recap
 
             # DTMF 0 triggers supervisor end handoff when supervisor line is configured
             ws.send_json({"type": "dtmf", "digit": "0"})
@@ -170,23 +185,25 @@ def test_cluster_merge_dispatch_and_dtmf_language_switch(tmp_path: Path) -> None
         assert len(board["receipts"]) == 1
         assert board["receipts"][0]["phone_number"] == "***-4420"
         # HANDED_OFF status must survive websocket close()
-        assert app.state.db.get_call_status("CA-TEST-1") == "HANDED_OFF"
+        assert app.state.db.get_call_status("CA" + "1" * 32) == "HANDED_OFF"
 
 
 def test_barge_in_cancels_stream_and_truncates_history(tmp_path: Path) -> None:
-    cfg = Settings(db_path=str(tmp_path / "barge.db"), require_twilio_signature=False)
+    cfg = Settings(db_path=str(tmp_path / "barge.db"), public_base_url="https://voice.example.test", twilio_account_sid="AC"+"0"*32, twilio_auth_token="test-auth-token", twilio_phone_number="+14155550102", require_twilio_signature=True)
     fake = FakeDispatchLLM(slow_mode=True)
     app = create_app(cfg, llm_override=fake)
 
     with TestClient(app) as client:
-        with client.websocket_connect("/ws/call") as ws:
+        with client.websocket_connect("/ws/call", headers=socket_headers(cfg)) as ws:
             ws.send_json(
                 {
                     "type": "setup",
                     "sessionId": "VX-BARGE-1",
-                    "callSid": "CA-BARGE-1",
+                    "callSid": "CA" + "4" * 32,
+                    "customParameters": grant(cfg, app.state.db, "CA" + "4" * 32, "+15550199999"),
                     "from": "+15550199999",
-                    "to": "+15550100911",
+                    "direction": "inbound",
+                    "accountSid":cfg.twilio_account_sid, "to": cfg.twilio_phone_number,
                 }
             )
             ws.send_json(
@@ -226,17 +243,19 @@ def test_barge_in_cancels_stream_and_truncates_history(tmp_path: Path) -> None:
         assert prior_model_turn == "Crews are preparing"
 
         calls = client.get("/api/incidents").json()["calls"]
-        call_row = next(c for c in calls if c["call_sid"] == "CA-BARGE-1")
+        call_row = next(c for c in calls if c["call_sid"] == mask_call_sid("CA" + "4" * 32))
         assert call_row["barge_in_count"] == 1
 
 
 def test_security_safety_truthfulness_and_simulator_isolation(tmp_path: Path) -> None:
     cfg = Settings(
         db_path=str(tmp_path / "guards.db"),
-        require_twilio_signature=False,
+        public_base_url="https://voice.example.test",
+        require_twilio_signature=True,
         twilio_account_sid="AC" + "5" * 32,
         twilio_auth_token="secret_" + "a" * 24,
-        twilio_phone_number="+15550001111",
+        twilio_phone_number="+15550001111", enable_outbound_calls=True,
+        outbound_operator_token="test-" + "offline-operator-placeholder",
         supervisor_phone_number="",
     )
     app = create_app(cfg, llm_override=FakeDispatchLLM())
@@ -274,20 +293,23 @@ def test_security_safety_truthfulness_and_simulator_isolation(tmp_path: Path) ->
         assert inc_row["assigned_unit_id"] is None
 
         # Outbound call participant binds `to` / recorded target, NOT Twilio `from`
-        db.record_outbound_call("CA-OUT-BOUND", "+15550198888")
-        with client.websocket_connect("/ws/call") as ws_out:
+        db.record_outbound_call("CA" + "5" * 32, "+15550198888")
+        with client.websocket_connect("/ws/call", headers=socket_headers(cfg)) as ws_out:
             ws_out.send_json({"type": "prompt", "voicePrompt": "Premature frame", "last": True})
-            premature = ws_out.receive_json()
-            assert "setup required" in premature["token"].lower()
+            with pytest.raises(WebSocketDisconnect) as invalid:
+                ws_out.receive_json()
+            assert invalid.value.code == 1008
 
+        with client.websocket_connect("/ws/call", headers=socket_headers(cfg)) as ws_out:
             ws_out.send_json(
                 {
                     "type": "setup",
                     "sessionId": "VX-OUT-1",
-                    "callSid": "CA-OUT-BOUND",
+                    "callSid": "CA" + "5" * 32,
                     "from": "+15550001111",
                     "to": "+15550198888",
-                    "direction": "outbound-api",
+                    "direction": "outbound-api", "accountSid":cfg.twilio_account_sid,
+                    "customParameters": grant(cfg, db, "CA" + "5" * 32, "+15550001111", "+15550198888", "outbound-api"),
                 }
             )
             # DTMF 1 with no linked ticket reports no ticket instead of first global incident
@@ -303,13 +325,14 @@ def test_security_safety_truthfulness_and_simulator_isolation(tmp_path: Path) ->
             assert "911" in txt0
 
         calls = db.list_calls()
-        out_row = next(c for c in calls if c["call_sid"] == "CA-OUT-BOUND")
+        out_row = next(c for c in calls if c["call_sid"] == "CA" + "5" * 32)
         assert out_row["caller_phone"] == "+15550198888"
 
         # Seed a live PSTN call with CA-12345678 and verify /ws/sim ignores client callSid & never touches live row
         assert db.upsert_call("CA-12345678", "VX-LIVE", "+15550197777", is_simulator=False) is True
-        with client.websocket_connect(
-            "/ws/sim", headers={"Origin": "https://dispatch-voice.94-237-97-125.sslip.io"}
+        local_cfg = Settings(db_path=cfg.db_path, public_base_url=cfg.public_base_url, require_twilio_signature=False)
+        with TestClient(create_app(local_cfg, llm_override=FakeDispatchLLM())) as local, local.websocket_connect(
+            "/ws/sim", headers={"Origin": "https://voice.example.test"}
         ) as ws_sim:
             ws_sim.send_json({"type": "setup", "callSid": "CA-12345678", "from": "+14158909999"})
             ws_sim.send_json({"type": "prompt", "voicePrompt": "1425 Elm Street Oakridge power line", "last": True})
@@ -349,11 +372,12 @@ async def test_dispatchzero_hud_payload_allowlist(tmp_path: Path) -> None:
 
     db = DispatchDB(str(tmp_path / "hud_dz.db"))
     cfg = Settings(
-        db_path=str(tmp_path / "hud_dz.db"),
-        require_twilio_signature=False,
-        twilio_account_sid="",
-        twilio_auth_token="",
-        twilio_phone_number="",
+        max_daily_live_sms=5, db_path=str(tmp_path / "hud_dz.db"), public_base_url="https://voice.example.test",
+        require_twilio_signature=True,
+        supervisor_phone_number="+14158909999",
+        twilio_account_sid="AC"+"0"*32,
+        twilio_auth_token="test-auth-token",
+        twilio_phone_number="+14155550102",
     )
     async with httpx.AsyncClient() as http:
         ex_err = ToolExecutor(db=db, settings=cfg, http_client=http)
@@ -368,9 +392,10 @@ async def test_dispatchzero_hud_payload_allowlist(tmp_path: Path) -> None:
         )
         await sess.handle_message({
             "type": "setup",
-            "callSid": "CA-HUD-DZ",
+            "callSid": "CA" + "6" * 32,
             "from": "+15550194420",
-            "customParameters": {"internalAuth": "SECRET_PARAM_DO_NOT_BROADCAST"},
+            "direction":"inbound", "accountSid":cfg.twilio_account_sid, "to":cfg.twilio_phone_number,
+            "customParameters": {**grant(cfg, db, "CA" + "6" * 32, "+15550194420"), "internalAuth": "SECRET_PARAM_DO_NOT_BROADCAST"},
         })
         await sess.handle_message({"type": "info", "code": "100", "description": {"nested": "LEAK_ME"}, "secretToken": "LEAK_ME"})
         await sess.handle_message({"type": "interrupt", "utteranceUntilInterrupt": "cut", "durationUntilInterruptMs": "bad"})
@@ -383,7 +408,7 @@ async def test_dispatchzero_hud_payload_allowlist(tmp_path: Path) -> None:
         # Verify aborted setup when upsert_call refuses live-call overwrite (setup_done stays False, close() leaves live row untouched & emits zero HUD)
         from app.cr_protocol import _sanitize_tool_hud_result
         assert _sanitize_tool_hud_result({"ok": True, "incident_id": {"nested": "bad"}, "sector": "Oakridge"}) == {"ok": True, "sector": "Oakridge"}
-        db.upsert_call("CA-EXISTING-LIVE", "VX-LIVE", "+15550191111", is_simulator=False)
+        db.upsert_call("CA" + "7" * 32, "VX-LIVE", "+15550191111", is_simulator=False)
         conflict_hud: list[dict] = []
 
         async def _cap_conflict_hud(ev: dict) -> None:
@@ -403,7 +428,9 @@ async def test_dispatchzero_hud_payload_allowlist(tmp_path: Path) -> None:
         try:
             await sess_conflict.handle_message({
                 "type": "setup",
-                "callSid": "CA-EXISTING-LIVE",
+                "callSid": "CA" + "7" * 32,
+                "accountSid":cfg.twilio_account_sid, "to":cfg.twilio_phone_number, "direction":"inbound",
+                "customParameters": grant(cfg, db, "CA" + "7" * 32, "+15550191111"),
                 "from": "+15550191111",
                 "callType": {"nested": "LEAK_ME"},
             })
@@ -413,13 +440,13 @@ async def test_dispatchzero_hud_payload_allowlist(tmp_path: Path) -> None:
             assert conflict_hud == []
         finally:
             db.upsert_call = orig_upsert  # type: ignore[method-assign]
-        live_intact = db.get_call("CA-EXISTING-LIVE")
+        live_intact = db.get_call("CA" + "7" * 32)
         assert live_intact is not None and live_intact["status"] == "ACTIVE" and live_intact["ended_at"] is None
 
         # Test raw JSON 1e309, 5000-digit integer, and deep nesting through live /ws/call handler without crashing
         with TestClient(create_app(cfg, llm_override=FakeDispatchLLM())) as c_inf:
-            with c_inf.websocket_connect("/ws/call") as ws_inf:
-                ws_inf.send_json({"type": "setup", "callSid": "CA-INF-1", "from": "+15550191122"})
+            with c_inf.websocket_connect("/ws/call", headers=socket_headers(cfg)) as ws_inf:
+                ws_inf.send_json({"type": "setup", "callSid": "CA" + "8" * 32, "from": "+15550191122", "direction":"inbound", "accountSid":cfg.twilio_account_sid, "to":cfg.twilio_phone_number, "customParameters": grant(cfg, db, "CA" + "8" * 32, "+15550191122")})
                 ws_inf.send_text('{"type": "interrupt", "utteranceUntilInterrupt": "cut", "durationUntilInterruptMs": 1e309}')
                 ws_inf.send_text('{"type": "info", "code": ' + ("9" * 5000) + "}")
                 ws_inf.send_text("[" * 400 + "]" * 400)
@@ -440,7 +467,7 @@ async def test_dispatchzero_hud_payload_allowlist(tmp_path: Path) -> None:
             broadcast_hud=_cap_hud,
             is_simulator=False,
         )
-        await sess2.handle_message({"type": "setup", "callSid": "CA-HUD-DZ2", "from": "+15550194420", "callType": {"nested": "LEAK_ME"}})
+        await sess2.handle_message({"type": "setup", "callSid": "CA" + "4" * 32, "from": "+15550194420", "direction":"inbound", "accountSid":cfg.twilio_account_sid, "to":cfg.twilio_phone_number, "customParameters": grant(cfg, db, "CA" + "4" * 32, "+15550194420"), "callType": {"nested": "LEAK_ME"}})
         await sess2.handle_message({"type": "prompt", "voicePrompt": {"nested": "LEAK_ME"}, "turnState": ["LEAK_ME"], "last": False})
         await sess2.handle_message({"type": "dtmf", "digit": {"nested": "LEAK_ME"}})
         await sess2.handle_message({"type": "prompt", "voicePrompt": "1425 Elm Street Oakridge power outage", "last": True})
@@ -617,11 +644,11 @@ async def test_dispatchzero_hud_payload_allowlist(tmp_path: Path) -> None:
     sim_cfg = Settings(
         db_path=str(tmp_path / "sim_surr.db"),
         require_twilio_signature=False,
-        public_base_url="https://dispatch-voice.94-237-97-125.sslip.io",
+        public_base_url="https://voice.example.test",
     )
     with TestClient(create_app(sim_cfg, llm_override=FakeDispatchLLM())) as c_surr:
         with c_surr.websocket_connect(
-            "/ws/sim", headers={"Origin": "https://dispatch-voice.94-237-97-125.sslip.io"}
+            "/ws/sim", headers={"Origin": "https://voice.example.test"}
         ) as ws_surr:
             ws_surr.send_text('{"type": "setup", "sessionId": "\\ud800"}')
             ws_surr.send_json({"type": "dtmf", "digit": "9"})
@@ -650,7 +677,7 @@ async def test_dispatchzero_hud_payload_allowlist(tmp_path: Path) -> None:
     esc_db = DispatchDB(str(tmp_path / "esc_elig.db"))
     async with httpx.AsyncClient() as http_esc:
         # Case A: Simulator call with supervisor configured -> stays ACTIVE, no end frame
-        cfg_sup = Settings(db_path=esc_db.db_path, require_twilio_signature=False, supervisor_phone_number="+14158909999")
+        cfg_sup = Settings(db_path=esc_db.db_path, twilio_account_sid="AC"+"0"*32, twilio_auth_token="test-auth-token", twilio_phone_number="+14155550102", require_twilio_signature=True, supervisor_phone_number="+14158909999")
         ws_sim_esc = _CaptWS()
         s_sim_esc = DispatchCallSession(
             websocket=ws_sim_esc,  # type: ignore[arg-type]
@@ -669,7 +696,7 @@ async def test_dispatchzero_hud_payload_allowlist(tmp_path: Path) -> None:
         assert esc_db.get_call(s_sim_esc.call_sid, include_simulator=True)["status"] == "ACTIVE"  # type: ignore[index]
 
         # Case B: Non-simulator call with empty supervisor_phone_number -> stays ACTIVE, no end frame
-        cfg_nosup = Settings(db_path=esc_db.db_path, require_twilio_signature=False, supervisor_phone_number="")
+        cfg_nosup = Settings(db_path=esc_db.db_path, twilio_account_sid="AC"+"0"*32, twilio_auth_token="test-auth-token", twilio_phone_number="+14155550102", require_twilio_signature=True, supervisor_phone_number="")
         ws_nosup = _CaptWS()
         s_nosup = DispatchCallSession(
             websocket=ws_nosup,  # type: ignore[arg-type]
@@ -680,12 +707,12 @@ async def test_dispatchzero_hud_payload_allowlist(tmp_path: Path) -> None:
             broadcast_hud=_cap_strict_hud,
             is_simulator=False,
         )
-        await s_nosup.handle_message({"type": "setup", "callSid": "CA-ESC-NOSUP", "from": "+14158900111"})
+        await s_nosup.handle_message({"type": "setup", "callSid": "CA" + "9" * 32, "from": "+14158900111", "direction":"inbound", "accountSid":cfg_nosup.twilio_account_sid, "to":cfg_nosup.twilio_phone_number, "customParameters": grant(cfg_nosup, esc_db, "CA" + "9" * 32, "+14158900111")})
         await s_nosup.handle_message({"type": "prompt", "voicePrompt": "Transfer me", "last": True})
         if s_nosup.turn_task is not None:
             await s_nosup.turn_task
         assert not any(f.get("type") == "end" for f in ws_nosup.frames)
-        assert esc_db.get_call("CA-ESC-NOSUP")["status"] == "ACTIVE"  # type: ignore[index]
+        assert esc_db.get_call("CA" + "9" * 32)["status"] == "ACTIVE"  # type: ignore[index]
 
         # Case C: Non-simulator call WITH supervisor_phone_number -> triggers handoff end & HANDED_OFF
         ws_real_esc = _CaptWS()
@@ -698,12 +725,12 @@ async def test_dispatchzero_hud_payload_allowlist(tmp_path: Path) -> None:
             broadcast_hud=_cap_strict_hud,
             is_simulator=False,
         )
-        await s_real_esc.handle_message({"type": "setup", "callSid": "CA-ESC-REAL", "from": "+14158900111"})
+        await s_real_esc.handle_message({"type": "setup", "callSid": "CA" + "2" * 32, "from": "+14158900111", "direction":"inbound", "accountSid":cfg_sup.twilio_account_sid, "to":cfg_sup.twilio_phone_number, "customParameters": grant(cfg_sup, esc_db, "CA" + "2" * 32, "+14158900111")})
         await s_real_esc.handle_message({"type": "prompt", "voicePrompt": "Transfer me", "last": True})
         if s_real_esc.turn_task is not None:
             await s_real_esc.turn_task
         assert any(f.get("type") == "end" for f in ws_real_esc.frames)
-        assert esc_db.get_call("CA-ESC-REAL")["status"] == "HANDED_OFF"  # type: ignore[index]
+        assert esc_db.get_call("CA" + "2" * 32)["status"] == "HANDED_OFF"  # type: ignore[index]
 
 
 @pytest.mark.asyncio
@@ -714,9 +741,9 @@ async def test_simulator_isolation_caller_ownership_dtmf2_optin_and_admin_reset(
 
     op_token = "admin_reset_secret_token_32chars"
     cfg = Settings(
-        db_path=str(tmp_path / "iso_reset.db"),
-        require_twilio_signature=False,
-        public_base_url="https://dispatch-voice.94-237-97-125.sslip.io",
+        db_path=str(tmp_path / "iso_reset.db"), max_daily_live_sms=10, twilio_account_sid="AC"+"0"*32, twilio_auth_token="test-auth-token", twilio_phone_number="+14155550102",
+        require_twilio_signature=True,
+        public_base_url="https://voice.example.test",
         outbound_operator_token=op_token,
         supervisor_phone_number="+14158909999",
     )
@@ -731,8 +758,9 @@ async def test_simulator_isolation_caller_ownership_dtmf2_optin_and_admin_reset(
         assert live_inc["ok"] is True
 
         # Anonymous /ws/sim traffic creates virtual SIM incidents/units & CANNOT touch live units or live incidents
-        with client.websocket_connect(
-            "/ws/sim", headers={"Origin": "https://dispatch-voice.94-237-97-125.sslip.io"}
+        local_cfg = Settings(db_path=cfg.db_path, public_base_url=cfg.public_base_url, require_twilio_signature=False)
+        with TestClient(create_app(local_cfg, llm_override=FakeDispatchLLM())) as local, local.websocket_connect(
+            "/ws/sim", headers={"Origin": "https://voice.example.test"}
         ) as ws_sim:
             ws_sim.send_json({"type": "setup", "callSid": "SIM-USER-1"})
             ws_sim.send_json({"type": "prompt", "voicePrompt": "1425 Elm Street Oakridge power line", "last": True})
@@ -780,7 +808,7 @@ async def test_simulator_isolation_caller_ownership_dtmf2_optin_and_admin_reset(
                 broadcast_hud=lambda ev: asyncio.sleep(0),  # type: ignore[arg-type,return-value]
                 is_simulator=False,
             )
-            await s_live.handle_message({"type": "setup", "callSid": "CA-OPTIN-DTMF", "from": "+14158900202"})
+            await s_live.handle_message({"type": "setup", "callSid": "CA" + "3" * 32, "from": "+14158900202", "direction":"inbound", "accountSid":cfg.twilio_account_sid, "to":cfg.twilio_phone_number, "customParameters": grant(cfg, db, "CA" + "3" * 32, "+14158900202")})
             prompt_live = await s_live._build_system_prompt()
             for si in sim_incs:
                 assert si["incident_id"] not in prompt_live
@@ -796,12 +824,12 @@ async def test_simulator_isolation_caller_ownership_dtmf2_optin_and_admin_reset(
         # Real unit exhausted via live path, then reset invalidates stale calls.incident_id & avoids reusing IDs
         assert db.dispatch_nearest_unit(live_inc["incident_id"], "gas", is_simulator=False)["ok"] is True
         assert db.dispatch_nearest_unit(live_inc["incident_id"], "gas", is_simulator=False)["unit_id"] == "GAS-04"
-        db.update_call_metrics("CA-OPTIN-DTMF", incident_id=live_inc["incident_id"])
+        db.update_call_metrics("CA" + "3" * 32, incident_id=live_inc["incident_id"])
         assert client.post("/api/admin/reset-board").status_code == 403
         assert client.post("/api/admin/reset-board", headers={"X-Operator-Token": "wrong"}).status_code == 403
         r_rst = client.post("/api/admin/reset-board", headers={"X-Operator-Token": op_token})
         assert r_rst.status_code == 200 and r_rst.json()["ok"] is True
-        assert db.get_call("CA-OPTIN-DTMF")["incident_id"] is None  # type: ignore[index]
+        assert db.get_call("CA" + "3" * 32)["incident_id"] is None  # type: ignore[index]
         new_inc = db.create_or_merge_incident("+14158900202", "Riverside Bridge", "gas_leak", "HIGH", "Gas 2", is_simulator=False)
         assert new_inc["incident_id"] != live_inc["incident_id"]
         assert {u["unit_id"] for u in db.list_units() if u["status"] == "AVAILABLE"} == before_avail

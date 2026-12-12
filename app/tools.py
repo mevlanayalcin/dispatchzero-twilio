@@ -52,7 +52,6 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "caller_phone": {"type": "STRING", "description": "Caller phone number."},
                 "location": {"type": "STRING", "description": "Address or sector of the emergency."},
                 "hazard_type": {
                     "type": "STRING",
@@ -68,7 +67,7 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
                     "description": "True if any injuries, trapped persons, or active flames/sparking threaten life.",
                 },
             },
-            "required": ["caller_phone", "location", "hazard_type", "severity", "details"],
+            "required": ["location", "hazard_type", "severity", "details"],
         },
     },
     {
@@ -93,10 +92,8 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
             "type": "OBJECT",
             "properties": {
                 "incident_id": {"type": "STRING", "description": "Incident ticket ID."},
-                "phone_number": {"type": "STRING", "description": "Caller E.164 phone number."},
-                "message": {"type": "STRING", "description": "Short confirmation SMS text."},
             },
-            "required": ["incident_id", "phone_number", "message"],
+            "required": ["incident_id"],
         },
     },
     {
@@ -139,6 +136,7 @@ class ToolExecutor:
         call_sid: str = "",
         *,
         board_generation: int | None = None,
+        caller_attested: bool = False,
     ) -> dict[str, Any]:
         """Run a named dispatch tool and return structured JSON result."""
         bound_caller = default_caller_phone
@@ -174,10 +172,11 @@ class ToolExecutor:
                 details=det,
                 injuries_reported=raw_inj,
                 is_simulator=self.is_simulator,
+                expected_board_generation=board_generation,
             )
         elif name == "dispatch_nearest_unit":
             inc_id = _require_scalar_str(args.get("incident_id"), "", 32)
-            u_type = _require_scalar_str(args.get("unit_type"), "electrical", 32)
+            u_type = _require_scalar_str(args.get("unit_type"), "", 32)
             if inc_id is None or u_type is None:
                 return {"ok": False, "error": "Invalid container argument"}
             if not VALID_INCIDENT_RE.fullmatch(inc_id):
@@ -199,6 +198,7 @@ class ToolExecutor:
                 phone_number=bound_caller,
                 call_sid=call_sid,
                 board_generation=board_generation,
+                caller_attested=caller_attested,
             )
         elif name == "escalate_to_supervisor":
             inc_id = _require_scalar_str(args.get("incident_id"), "GENERAL", 32)
@@ -221,11 +221,7 @@ class ToolExecutor:
                 and bool(self.settings.supervisor_phone_number)
                 and validate_e164(self.settings.supervisor_phone_number)
             )
-            if handoff_eligible:
-                ok_xfer, _ = await asyncio.to_thread(self.db.reserve_transfer_slot, bound_caller)
-                if not ok_xfer:
-                    handoff_eligible = False
-                    result["transfer_rate_limited"] = True
+            # Capacity and the decision are committed together when the session ends.
             result["trigger_handoff"] = handoff_eligible
             if bool(result.get("ok")) and not handoff_eligible:
                 result["handoff_eligible"] = False
@@ -243,11 +239,15 @@ class ToolExecutor:
         call_sid: str = "",
         *,
         board_generation: int | None = None,
+        caller_attested: bool = False,
     ) -> dict[str, Any]:
         if not VALID_INCIDENT_RE.fullmatch(incident_id):
             return {"ok": False, "error": "Unknown or invalid incident_id"}
         inc = await asyncio.to_thread(
-            self.db.get_incident, incident_id, is_simulator=self.is_simulator
+            self.db.get_incident,
+            incident_id,
+            is_simulator=self.is_simulator,
+            expected_board_generation=board_generation,
         )
         if not inc:
             return {"ok": False, "error": "Unknown or invalid incident_id"}
@@ -256,12 +256,21 @@ class ToolExecutor:
             incident_id,
             phone_number,
             is_simulator=self.is_simulator,
+            allow_reporter=True,
         )
         if not owns:
             return {"ok": False, "error": "Incident does not belong to this caller"}
         effective_call_sid = call_sid or f"CALL-{phone_number}"
-        if await asyncio.to_thread(self.db.has_sms_receipt_for_call_incident, effective_call_sid, incident_id):
-            return {"ok": False, "error": "SMS receipt already sent for this call and incident"}
+        previous = await asyncio.to_thread(
+            self.db.sms_outcome,
+            effective_call_sid,
+            incident_id,
+            expected_board_generation=board_generation,
+        )
+        if previous is not None:
+            return previous
+        if not self.is_simulator and self.settings.max_daily_live_sms <= 0:
+            return {"ok": False, "error": "Live SMS is disabled for this demo.", "delivery_mode": "DISABLED"}
         unit_label = inc.get("assigned_unit_id") or "pending assignment"
         template_msg = (
             f"DispatchZero Demo Ticket {incident_id} ({inc['sector']} / {inc['status']}, unit {unit_label}). "
@@ -274,14 +283,21 @@ class ToolExecutor:
             not self.is_simulator
             and self.settings.twilio_rest_configured
             and not phone_number.startswith("SIM-")
+            and not phone_number.startswith("ANON-")
+            and not phone_number.startswith("UNVERIFIED-")
         )
         if can_attempt_live:
-            if not validate_outbound_phone(phone_number):
-                return {"ok": False, "error": "Live SMS supports non-premium US/CA (+1) geographic numbers only"}
-            if not await asyncio.to_thread(self.db.has_sms_opt_in, phone_number):
+            if not caller_attested or not call_sid:
                 return {
                     "ok": False,
-                    "error": "Live SMS requires recorded recipient opt-in (press 2 on the call or confirm consent on outbound dial).",
+                    "error": "Live SMS requires verified voice caller ID or operator outbound confirmation.",
+                }
+            if not validate_outbound_phone(phone_number):
+                return {"ok": False, "error": "Live SMS supports non-premium US/CA (+1) geographic numbers only"}
+            if not await asyncio.to_thread(self.db.has_sms_opt_in, phone_number, effective_call_sid):
+                return {
+                    "ok": False,
+                    "error": "Live SMS requires recorded recipient opt-in for this call (press 2 on the call or confirm consent on outbound dial).",
                 }
             ok_slot, slot_info = await asyncio.to_thread(
                 self.db.reserve_live_sms_slot,
@@ -293,24 +309,31 @@ class ToolExecutor:
                 caller_phone=phone_number,
                 is_simulator=self.is_simulator,
                 expected_board_generation=board_generation,
+                caller_attested=caller_attested,
             )
             if not ok_slot:
+                if slot_info == "duplicate_call_incident":
+                    prior = await asyncio.to_thread(self.db.sms_outcome, effective_call_sid, incident_id,
+                                                    expected_board_generation=board_generation)
+                    if prior is not None:
+                        return prior
                 return {"ok": False, "error": f"Live SMS rate limit or duplicate guard blocked ({slot_info})"}
             url = (
                 f"https://api.twilio.com/2010-04-01/Accounts/"
                 f"{self.settings.twilio_account_sid}/Messages.json"
             )
             try:
-                resp = await self.http_client.post(
-                    url,
-                    data={
-                        "To": phone_number,
-                        "From": self.settings.twilio_phone_number,
-                        "Body": template_msg[:320],
-                    },
-                    auth=(self.settings.twilio_account_sid, self.settings.twilio_auth_token),
-                    timeout=8.0,
-                )
+                async with asyncio.timeout(8):
+                    resp = await self.http_client.post(
+                        url,
+                        data={
+                            "To": phone_number,
+                            "From": self.settings.twilio_phone_number,
+                            "Body": template_msg[:320],
+                        },
+                        auth=(self.settings.twilio_account_sid, self.settings.twilio_auth_token),
+                        timeout=8.0,
+                    )
                 if resp.status_code in (200, 201):
                     delivery_mode = "QUEUED_TWILIO"
                     try:
@@ -333,15 +356,17 @@ class ToolExecutor:
                         incident_id=incident_id,
                         phone_number=phone_number,
                         message=template_msg[:320],
-                        delivery_mode="FAILED_CANCELLED",
+                        delivery_mode="UNKNOWN_CANCELLED",
                         twilio_sid=None,
                         call_sid=effective_call_sid,
+                        expected_board_generation=board_generation,
+                        keep_audit_on_stale=True,
                     )
                 )
                 raise
-            except Exception as exc:  # pragma: no cover - network exception fallback
-                logger.warning("Twilio SMS fallback (%s): %s", type(exc).__name__, exc)
-                delivery_mode = "FAILED_LOCAL"
+            except Exception as exc:
+                logger.warning("Twilio SMS outcome unknown (%s)", type(exc).__name__)
+                delivery_mode = "UNKNOWN_TRANSPORT"
 
         return await asyncio.to_thread(
             self.db.record_sms_receipt,
@@ -351,4 +376,6 @@ class ToolExecutor:
             delivery_mode=delivery_mode,
             twilio_sid=twilio_sid,
             call_sid=effective_call_sid,
+            expected_board_generation=board_generation,
+            keep_audit_on_stale=can_attempt_live,
         )
